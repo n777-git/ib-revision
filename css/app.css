@@ -83,7 +83,7 @@ p{margin:.4em 0}
 .unit:hover{border-color:var(--acc)}
 .unit .n{grid-row:span 3;width:44px;height:44px;border-radius:12px;background:var(--acc-soft);color:var(--acc);display:grid;place-items:center;font-weight:800;font-size:18px}
 .unit h3{font-size:17px}
-.unit .d{font-size:14px;color:var(--mute)}
+.unit .d{font-size:14px;color:var(--mute);width:auto;height:auto;background:none;border-radius:0}
 .unit .m{display:flex;align-items:center;gap:10px;font-size:13px;color:var(--mute)}
 .unit .m .meter{flex:1}
 
