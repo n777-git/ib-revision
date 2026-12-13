@@ -1,0 +1,1040 @@
+/* IB Revision — one shared app. All subject content lives in data/<subject>/*.json.
+   Adding a subject = add its folder + an entry in data/subjects.json, then run build.ps1. */
+"use strict";
+
+/* ---------- data loading ---------- */
+const BUNDLE = window.REV_BUNDLE || {};
+async function getData(path){
+  if (BUNDLE[path]) return BUNDLE[path];
+  const r = await fetch("data/" + path, {cache:"no-cache"});
+  if (!r.ok) throw new Error("Missing data file: data/" + path);
+  return r.json();
+}
+const DB = {subjects:[], subj:{}};   // DB.subj[id] = {meta, units:[...]}
+async function loadSubject(id){
+  if (DB.subj[id]) return DB.subj[id];
+  await MS_READY;
+  const meta = await getData(id + "/subject.json");
+  const units = await Promise.all((meta.units||[]).map(u => getData(id + "/" + u + ".json").then(d => ({...d, file:u}))));
+  units.forEach(u => {   // give every item a stable, subject-unique id
+    (u.mcq||[]).forEach((q,i)=>{ q.id = q.id || u.file+"-m"+(i+1); q.kind="mcq"; q.unit=u.file });
+    (u.calc||[]).forEach((q,i)=>{ q.id = q.id || u.file+"-c"+(i+1); q.kind="calc"; q.unit=u.file });
+    (u.written||[]).forEach((q,i)=>{ q.id = q.id || u.file+"-w"+(i+1); q.unit=u.file });
+  });
+  const reading = BUNDLE[id + "/reading.json"] || null;   // what to read per subtopic (optional; built by tools/make-reading.ps1)
+  return DB.subj[id] = {meta, units, reading};
+}
+
+/* ---------- saved progress (this device only) ---------- */
+const KEY = "ibRevision_v1";
+let S = {subj:null, tab:{}, q:{}, w:{}, fc:{}, p1:{}, rd:{}};
+try { Object.assign(S, JSON.parse(localStorage.getItem(KEY)) || {}); } catch(e){}
+const save = () => { if (S.subj) DIRTY.add(S.subj); try { localStorage.setItem(KEY, JSON.stringify(S)); } catch(e){ if (!CLOUD) toast("Couldn't save: browser storage is full or blocked"); } cloudPush(); ghPush(); };
+const qk = (subj,id) => subj + ":" + id;
+
+/* ---------- markschemes: encrypted in the public site (build.ps1), unlocked with a key pasted once ----------
+   The key syncs to your other devices through the private gist ("_me"). Locked questions carry lk:1. */
+let MS_OK = !window.REV_MS;
+async function msUnlock(key){
+  if (MS_OK) return true; if (!key || !window.crypto || !crypto.subtle) return false;
+  try{
+    const bin=s=>Uint8Array.from(atob(s.trim()),c=>c.charCodeAt(0)), b=bin(window.REV_MS);
+    const ck=await crypto.subtle.importKey("raw",bin(key),"AES-CBC",false,["decrypt"]);
+    const map=JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({name:"AES-CBC",iv:b.slice(0,16)},ck,b.slice(16))));
+    for (const [f,qs] of Object.entries(map)){ const w=BUNDLE[f]&&BUNDLE[f].written; if (!w) continue;
+      for (const [i,x] of Object.entries(qs)) if (w[i]){ Object.assign(w[i],x); delete w[i].lk; } }
+    return MS_OK=true;
+  }catch(e){ return false; }
+}
+const MS_READY = msUnlock(S.mskey);
+function msLockBox(){
+  $("#fb").innerHTML=`<div class="fb"><h4>Markschemes are locked</h4>
+    <p class="small mute">They're encrypted on the public site. Paste your markscheme key once and it syncs to your other devices.</p>
+    <div class="row"><input id="msk" placeholder="markscheme key" autocomplete="off" style="flex:1;min-width:0;padding:9px 11px;border-radius:9px;border:1px solid var(--ring);background:var(--bg);color:var(--ink)"><button class="btn sm" id="msgo">unlock</button></div></div>`;
+  $("#msgo").onclick=async()=>{ const k=$("#msk").value.trim();
+    if (await msUnlock(k)){ S.mskey=k; DIRTY.add("_me"); save(); toast("markschemes unlocked"); route(); } else toast("that key didn't work"); };
+}
+function record(subj, item, ok){
+  const k = qk(subj,item.id), r = S.q[k] || {c:0,n:0};
+  r.n++; if (ok) r.c++; r.last = ok ? 1 : 0; r.t = Date.now(); S.q[k] = r; bump("q");
+}
+
+/* ---------- sync: when opened from the claude.ai link, progress is kept in your Claude account ---------- */
+let CLOUD = null; const DIRTY = new Set();
+const tOf = v => typeof v === "number" ? Math.abs(v) : (v && v.t) || 0;
+function sliceOf(sid){
+  if (sid==="_me") return {day:S.day||{}, akw:S.akw||null, mskey:S.mskey||null};
+  const p = sid + ":", pick = m => Object.fromEntries(Object.entries(m||{}).filter(([k]) => k.startsWith(p)));
+  return {q: pick(S.q), w: pick(S.w), fc: pick(S.fc), rd: pick(S.rd), p1: S.p1[sid] || null, rs: (S.rs||{})[sid] || 0};
+}
+function mergeIn(sid, R){
+  if (sid==="_me"){ let ch=false; S.day=S.day||{};
+    if (R.akw && (!S.akw || (R.akw.t||0)>(S.akw.t||0))){ S.akw=R.akw; ch=true; }
+    if (R.mskey && !S.mskey){ S.mskey=R.mskey; ch=true; msUnlock(R.mskey).then(ok=>{ if (ok) route(); }); }
+    for (const [k,r] of Object.entries(R.day||{})){ const l=S.day[k]||{h:[]}; const m={...l};
+    for (const f of ["q","fc","w","min","rd","t"]) if ((r[f]||0)>(l[f]||0)){ m[f]=r[f]; ch=true; }
+    if (r.ak && (!l.ak || (r.ak.t||0)>(l.ak.t||0))){ m.ak=r.ak; ch=true; }
+    if (r.plan && (!l.plan || (r.plan.at||Infinity)<(l.plan.at||Infinity))){ m.plan=r.plan; ch=true; }   // both devices keep the first plan made that day
+    const h=[...new Set([...(l.h||[]),...(r.h||[])])]; if (h.length!==(l.h||[]).length) ch=true; m.h=h; S.day[k]=m; } return ch; }
+  S.rs = S.rs || {}; const rs = Math.max(S.rs[sid]||0, R.rs||0); S.rs[sid] = rs; let changed = false;
+  S.rd = S.rd || {};
+  for (const m of ["q","w","fc","rd"]) {
+    for (const [k,v] of Object.entries(S[m])) if (k.startsWith(sid+":") && rs && tOf(v) <= rs) { delete S[m][k]; changed = true; }
+    for (const [k,v] of Object.entries(R[m]||{})) { if (rs && tOf(v) <= rs) continue; if (!(k in S[m]) || tOf(v) > tOf(S[m][k])) { S[m][k] = v; changed = true; } }
+  }
+  if (R.p1 && (!S.p1[sid] || tOf(R.p1) > tOf(S.p1[sid]))) { S.p1[sid] = R.p1; changed = true; }
+  return changed;
+}
+function cloudPush(){
+  if (!CLOUD) return; clearTimeout(CLOUD.timer);
+  CLOUD.timer = setTimeout(async () => {
+    for (const sid of [...DIRTY]) {
+      DIRTY.delete(sid);
+      try { await CLOUD.db.doc(`data/users/${CLOUD.id}/${sid}`).set({s: JSON.stringify(sliceOf(sid)), t: Date.now()}); }
+      catch(e){ DIRTY.add(sid); console.warn("sync failed", e); }
+    }
+  }, 1500);
+}
+async function cloudInit(){
+  if (!window.claude || !window.claude.use) return;
+  try {
+    const [db, user] = await Promise.all([window.claude.use("db"), window.claude.use("user")]);
+    if (!db || !user) return;
+    const id = await user.id(); if (!id) return;
+    if (!DB.subjects.length) DB.subjects = (await getData("subjects.json")).subjects;
+    let changed = false;
+    for (const s of [...DB.subjects, {id:"_me"}]) {
+      const snap = await db.doc(`data/users/${id}/${s.id}`).get();
+      if (snap.exists) { try { changed = mergeIn(s.id, JSON.parse(snap.data().s || "{}")) || changed; } catch(e){} }
+      DIRTY.add(s.id);
+    }
+    CLOUD = {db, id, timer: null};
+    addEventListener("online", cloudPush); setInterval(() => { if (DIRTY.size) cloudPush(); }, 60000);
+    try { localStorage.setItem(KEY, JSON.stringify(S)); } catch(e){}
+    cloudPush();
+    if (changed && !document.querySelector(".playhead, textarea.ans:focus, .fc")) route();
+    const f = document.querySelector(".foot .where-saved"); if (f) f.textContent = "Progress syncs to your Claude account (phone and laptop).";
+  } catch(e){ console.warn("sync unavailable", e); }
+}
+/* ---------- sync through a private GitHub gist (for the offline website) ---------- */
+const GHK="ibRevision_gh", GHF="ib-revision-progress.json";
+let GH=null; try{ GH=JSON.parse(localStorage.getItem(GHK)); }catch(e){}
+const ghState={busy:false, last:0, err:""};
+async function ghApi(path, opt={}){
+  const r=await fetch("https://api.github.com"+path,{...opt,headers:{"Authorization":"Bearer "+GH.token,"Accept":"application/vnd.github+json",...(opt.body?{"Content-Type":"application/json"}:{})}});
+  if(!r.ok) throw new Error(r.status===401?"key not accepted":"github "+r.status);
+  return r.json();
+}
+function ghPack(){ const subjects={}; for (const s of DB.subjects) subjects[s.id]=sliceOf(s.id); return {v:1, at:Date.now(), subjects, me:sliceOf("_me")}; }
+function ghMerge(B){ let ch=false; for (const [sid,sl] of Object.entries(B.subjects||{})) ch=mergeIn(sid,sl)||ch; if (B.me) ch=mergeIn("_me",B.me)||ch; return ch; }
+async function ghFind(){
+  if (GH.gist) return GH.gist;
+  const list=await ghApi("/gists?per_page=100"); const g=list.find(x=>x.files&&x.files[GHF]);
+  if (g) GH.gist=g.id;
+  else GH.gist=(await ghApi("/gists",{method:"POST",body:JSON.stringify({description:"IB Revision progress",public:false,files:{[GHF]:{content:"{}"}}})})).id;
+  localStorage.setItem(GHK,JSON.stringify(GH)); return GH.gist;
+}
+async function ghSync(){
+  if (!GH||!GH.token||ghState.busy||!navigator.onLine) return;
+  ghState.busy=true;
+  try{
+    if (!DB.subjects.length) DB.subjects=(await getData("subjects.json")).subjects;
+    const id=await ghFind(), g=await ghApi("/gists/"+id), f=g.files[GHF];
+    let remote={}; try{ remote=JSON.parse(f.truncated?await (await fetch(f.raw_url)).text():f.content||"{}"); }catch(e){}
+    const changed=ghMerge(remote);
+    try{ localStorage.setItem(KEY, JSON.stringify(S)); }catch(e){}
+    await ghApi("/gists/"+id,{method:"PATCH",body:JSON.stringify({files:{[GHF]:{content:JSON.stringify(ghPack())}}})});
+    ghState.last=Date.now(); ghState.err="";
+    if (changed && !document.querySelector(".playhead, textarea.ans, .fc, .modal")) route();
+  }catch(e){ ghState.err=e.message; }
+  ghState.busy=false; const el=$("#syncst"); if (el) el.textContent=ghLabel();
+}
+let ghTimer=null; function ghPush(){ if (!GH||!GH.token) return; clearTimeout(ghTimer); ghTimer=setTimeout(ghSync, 4000); }
+function ghLabel(){ if (!GH||!GH.token) return "sync off"; if (ghState.err) return "sync: "+ghState.err; if (ghState.busy) return "syncing…"; return ghState.last?"synced":"sync on"; }
+addEventListener("online", ghSync); setInterval(()=>{ if (GH&&GH.token) ghSync(); }, 120000);
+document.addEventListener("visibilitychange", ()=>{ if (document.visibilityState==="visible") ghSync(); });
+function syncBox(){
+  const m=document.createElement("div"); m.className="modal";
+  m.innerHTML=`<div class="card"><h2>sync</h2>
+    <p class="small mute">Paste a GitHub key with only the <b>gist</b> permission. Use the same key on your phone and laptop.</p>
+    <p class="small"><a href="https://github.com/settings/tokens/new?scopes=gist&description=IB%20Revision" target="_blank" rel="noopener">make a key on GitHub ↗</a></p>
+    <input class="in" id="ghk" placeholder="ghp_…" autocomplete="off" value="">
+    <div class="row" style="justify-content:space-between;margin-top:12px"><button class="btn ghost sm" data-n>close</button><span class="row">${GH&&GH.token?`<button class="btn ghost sm" data-off>turn off</button>`:""}<button class="btn sm" data-y>save</button></span></div></div>`;
+  document.body.appendChild(m);
+  m.querySelector("[data-n]").onclick=()=>m.remove();
+  const off=m.querySelector("[data-off]"); if (off) off.onclick=()=>{ localStorage.removeItem(GHK); GH=null; m.remove(); route(); };
+  m.querySelector("[data-y]").onclick=async()=>{ const t=m.querySelector("#ghk").value.trim(); if(!t) return;
+    GH={token:t}; localStorage.setItem(GHK,JSON.stringify(GH)); m.remove(); toast("connecting…"); await ghSync(); toast(ghLabel()); route(); };
+}
+/* ---------- helpers ---------- */
+const $ = s => document.querySelector(s);
+const app = $("#app");
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const shuffle = a => { a = a.slice(); for (let i=a.length-1;i>0;i--){ const j=Math.floor(Math.random()*(i+1)); [a[i],a[j]]=[a[j],a[i]]; } return a; };
+const L = "ABCDEF";
+const plural = (n,w) => n + " " + w + (n===1?"":"s");
+function toast(msg){ const t=document.createElement("div"); t.className="toast"; t.textContent=msg; document.body.appendChild(t); setTimeout(()=>t.remove(),2200); }
+function confirmBox(msg, yes, yesLabel="Yes"){
+  const m=document.createElement("div"); m.className="modal";
+  m.innerHTML=`<div class="card"><p style="margin-top:0;font-weight:600">${esc(msg)}</p><div class="row" style="justify-content:flex-end;margin-top:14px"><button class="btn ghost" data-n>Cancel</button><button class="btn" data-y>${esc(yesLabel)}</button></div></div>`;
+  document.body.appendChild(m);
+  m.querySelector("[data-n]").onclick=()=>m.remove();
+  m.querySelector("[data-y]").onclick=()=>{ m.remove(); yes(); };
+}
+// light formatting for note text: **bold**, *italic*, line breaks
+const fmt = s => esc(s).replace(/\*\*(.+?)\*\*/g,"<b>$1</b>").replace(/\*(.+?)\*/g,"<i>$1</i>").replace(/\n/g,"<br>");
+function setSubjectTheme(id){ document.body.dataset.subj = id || ""; }
+const go = h => { if (location.hash === h) route(); else location.hash = h; };
+let SUB = null;               // currently loaded subject
+let quitTo = null;            // where ✕ in a quiz returns to
+
+/* ---------- progress maths ---------- */
+const practiceItems = u => [...(u.mcq||[]), ...(u.calc||[])];
+function stats(subj, items){
+  let c=0,n=0,mastered=0,tried=0;
+  items.forEach(it => { const r=S.q[qk(subj,it.id)]; if (r){ c+=r.c; n+=r.n; tried++; if (r.last) mastered++; } });
+  return {c,n,tried,mastered,total:items.length,pct:n?Math.round(c/n*100):null,mast:items.length?Math.round(mastered/items.length*100):0};
+}
+const dotCls = p => p==null ? "" : p>=75 ? "g" : p>=50 ? "a" : "r";
+function weakest(subj, u){
+  const subs = (u.subtopics||[]).map(s => {
+    const items = practiceItems(u).filter(q => q.s === s.id);
+    return {s, items, st: stats(subj, items)};
+  }).filter(x => x.items.length);
+  if (!subs.length) return null;
+  const tried = subs.filter(x => x.st.pct!=null).sort((a,b)=>a.st.pct-b.st.pct);
+  if (tried.length && tried[0].st.pct < 75) return tried[0];
+  const untried = subs.filter(x => x.st.pct==null);
+  return untried[0] || tried[0];
+}
+
+/* ---------- router ---------- */
+// #/ · #/<subj> · #/<subj>/exam · #/<subj>/u/<unit> · #/<subj>/u/<unit>/<tool>
+async function route(){
+  const parts = location.hash.replace(/^#\/?/,"").split("/").filter(Boolean).map(decodeURIComponent);
+  if (!DB.subjects.length) DB.subjects = (await getData("subjects.json")).subjects;
+  if (!parts.length || parts[0]==="today") { quitTo=null; return todayPage(); }
+  let sid = parts[0] || S.subj || DB.subjects[0].id;
+  if (!DB.subjects.find(s=>s.id===sid)) sid = DB.subjects[0].id;
+  if (S.subj !== sid){ S.subj = sid; save(); }
+  setSubjectTheme(sid);
+  try { SUB = await loadSubject(sid); }
+  catch(e){ app.innerHTML = `<div class="card"><h2>Couldn't load ${esc(sid)}</h2><p class="mute">${esc(e.message)}</p></div>`; return; }
+  $("#where").textContent = SUB.meta.name + (SUB.meta.level ? " " + SUB.meta.level : "");
+  quitTo = null;
+  if (parts[1]==="u" && parts[2]){
+    const u = SUB.units.find(x=>x.file===parts[2]);
+    if (!u) return go("#/"+sid);
+    const tool = parts[3];
+    if (!tool) return topicPage(u);
+    if (tool==="notes") return notesPage(u, parts[4]);
+    if (tool==="glossary") return glossaryPage([u], u.name, "#/"+sid+"/u/"+u.file);
+    if (tool==="flashcards") return flashcards(u);
+    if (tool==="reading") return readingPage(u);
+    if (tool==="written") return writtenList(u.written||[], u.name, "#/"+sid+"/u/"+u.file, parts[4]);
+    if (tool==="calc") return calcList(u.calc||[], u.name, "#/"+sid+"/u/"+u.file);
+    return topicPage(u);
+  }
+  if (parts[1]==="exam"){
+    S.tab[sid]="exam"; save();
+    const sec = parts[2];
+    if (sec==="p1") return p1Page();
+    if (sec==="glossary") return glossaryPage(SUB.units, "All units", "#/"+sid+"/exam");
+    if (sec==="written") return writtenList(SUB.units.flatMap(u=>u.written||[]), "All units", "#/"+sid+"/exam", parts[3]);
+    if (sec==="calc") return calcList(SUB.units.flatMap(u=>u.calc||[]), "All units", "#/"+sid+"/exam");
+    if (sec==="gaps") return gapsPage();
+    if (sec==="print") return printPage();
+    return home("exam");
+  }
+  return home(parts[1]==="topics" ? "topics" : (S.tab[sid] || "topics"));
+}
+window.addEventListener("hashchange", route);
+$("#brand").onclick = () => go("#/today");
+
+/* ---------- today: daily habits, focus timer, streak ---------- */
+const dayKey = (d=new Date()) => d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0");
+function dayRec(k=dayKey()){ S.day=S.day||{}; return S.day[k]=S.day[k]||{q:0,fc:0,w:0,min:0,h:[],t:0}; }
+function bump(f,n=1){ const d=dayRec(); d[f]=(d[f]||0)+n; d.t=Date.now(); DIRTY.add("_me"); save(); }
+const HABITS=[
+  {k:"fc", t:"flashcards", goal:20, auto:d=>d.fc},
+  {k:"q",  t:"quick quiz", goal:10, auto:d=>d.q},
+  {k:"w",  t:"exam question", goal:1, auto:d=>d.w},
+  {k:"min",t:"focus", goal:50, auto:d=>d.min, u:"min"},
+  {k:"read",t:"textbook reading"},
+  {k:"anki",t:"anki", info:d=>d.ak?`${d.ak.r} done · ${d.ak.due} due`:"", done:d=>!!(d.ak&&d.ak.decks&&d.ak.decks.length&&d.ak.due===0)},
+];
+function habitDone(h,d){ return h.auto ? (h.auto(d)||0)>=h.goal : (d.h||[]).includes(h.k) || !!(h.done&&h.done(d)); }
+function dayScore(d){ if (!d) return 0; if (d.plan) return CORE.filter(c=>c.done(d)).length/CORE.length; return HABITS.filter(h=>habitDone(h,d)).length/HABITS.length; }
+function streak(){ let n=0, d=new Date(); if (dayScore(S.day&&S.day[dayKey(d)])<.5) d.setDate(d.getDate()-1);
+  for(;;){ const r=S.day&&S.day[dayKey(d)]; if (!r || dayScore(r)<.5) break; n++; d.setDate(d.getDate()-1); } return n; }
+function timerTick(){
+  const T=S.timer; if(!T) return;
+  const left=T.end-Date.now();
+  if (left<=0){ const d=dayRec(); d.min=(d.min||0)+T.len; d.t=Date.now(); S.timer=null; DIRTY.add("_me"); save();
+    toast("Focus block done · +"+T.len+" min"); try{navigator.vibrate&&navigator.vibrate([200,100,200]);}catch(e){}
+    if (location.hash.startsWith("#/today")||!location.hash) todayPage(); return; }
+  const el=$("#tleft"); if (el) el.textContent=Math.floor(left/60000)+":"+String(Math.floor(left/1000)%60).padStart(2,"0");
+  const tb=$("#tbadge"); if (tb) tb.textContent="● "+Math.ceil(left/60000)+"m";
+}
+setInterval(timerTick,1000);
+function dial(val,goal,label){
+  const C=2*Math.PI*54, f=Math.max(0,Math.min(1,goal?val/goal:0)), a=(f*C).toFixed(2), ang=f*2*Math.PI;
+  const hx=(64+54*Math.cos(ang)).toFixed(2), hy=(64+54*Math.sin(ang)).toFixed(2);
+  return `<div class="dial ${f>=1?"hit":""}"><svg viewBox="0 0 128 128"><defs><linearGradient id="dialg" x1="0" y1="1" x2="1" y2="0"><stop offset="0" class="g1"/><stop offset="1" class="g2"/></linearGradient><filter id="dglow" x="-90%" y="-90%" width="280%" height="280%"><feGaussianBlur stdDeviation="6"/></filter></defs>
+   <circle class="track" cx="64" cy="64" r="54"/>${f>0?`<circle class="aglow" cx="64" cy="64" r="54" filter="url(#dglow)" stroke-dasharray="${a} ${C}"/><circle class="arc" cx="64" cy="64" r="54" stroke-dasharray="${a} ${C}"/><circle class="head" cx="${hx}" cy="${hy}" r="6"/>`:""}</svg>
+   <div class="mid"><span class="pc">${val}</span><span class="of">${esc(label)}</span></div></div>`;
+}
+/* ---------- weak topics: one score per subtopic ----------
+   Anki Again +2, Anki Hard +1 (last 7 days) · wrong quiz answer +1.5 · marks lost on a written answer up to +3
+   (quiz and written fade by half each week) · not read yet +0.5, only for topics that already show a problem */
+const decay = t => t ? Math.pow(.5, Math.max(0,(Date.now()-t)/864e5)/7) : 1;
+async function topicScores(sids=DB.subjects.map(s=>s.id)){
+  const W=S.akw||{again:[],hard:[]}, A=new Set(W.again), H=new Set(W.hard), out=[];
+  for (const sid of sids){ let sub; try{ sub=await loadSubject(sid); }catch(e){ continue; }
+    const s=DB.subjects.find(x=>x.id===sid);
+    for (const u of sub.units){
+      const T={}, get=id=>T[id||""]=T[id||""]||{a:0,h:0,qw:0,wl:0,terms:[],ms:[],score:0};
+      for (const c of deck(u,sid)){
+        if (A.has(c.key)){ const x=get(c.s); x.a++; x.terms.push(c.f); x.score+=2; }
+        else if (H.has(c.key)){ const x=get(c.s); x.h++; x.terms.push(c.f); x.score+=1; } }
+      for (const q of practiceItems(u)){ const r=S.q[qk(sid,q.id)];
+        if (r && !r.last){ const x=get(q.s); x.qw++; x.score+=1.5*decay(r.t); } }
+      for (const q of (u.written||[])){ const r=S.w[qk(sid,q.id)]; if (!r||!q.m) continue;
+        const lost=1-(r.last??r.best??0)/q.m; if (lost>0){ const x=get(q.s); x.wl++; x.score+=3*lost*decay(r.t);
+          if (r.miss&&q.ms) x.ms.push(...r.miss.map(i=>q.ms[i]).filter(Boolean)); } }
+      const rl=Object.fromEntries(readList(u,sid).map(it=>[it.s,it]));
+      for (const [id,x] of Object.entries(T)){ if (x.score<=0.2) continue;
+        const st=(u.subtopics||[]).find(t=>t.id===id), rd=rl[id];
+        if (rd && rdVal(rd)===0){ x.unread=1; x.score+=.5; }
+        out.push({s, sid, u, sub:id, title:st?st.title:u.name, rd, ...x}); }
+    }
+  }
+  return out.sort((p,q)=>q.score-p.score);
+}
+function weakWhy(x){
+  return [x.a&&`${x.a} again`, x.h&&`${x.h} hard`, x.qw&&`${x.qw} quiz wrong`, x.wl&&`marks lost on ${x.wl}`, x.unread&&"not read"].filter(Boolean).join(" · ");
+}
+function weakRows(list){
+  return list.map(x=>`<button class="wrow" data-go="#/${x.sid}/u/${x.u.file}/${x.rd?"reading":"notes"+(x.sub?"/"+encodeURIComponent(x.sub):"")}" title="${esc(x.terms.slice(0,10).join(" · "))}">
+    <i style="background:${x.s.color}"></i><span>${esc(x.sub&&!/\.0$/.test(x.sub)?x.sub+" ":"")}${esc(x.title)}</span><em>${esc(weakWhy(x))}</em></button>`).join("");
+}
+const bindGo = el => el.querySelectorAll("[data-go]").forEach(b=>b.onclick=()=>go(b.dataset.go));
+/* ---------- today: a ~45-min plan (anki ~15, read ~20, check ~10) + "got more time?" ----------
+   The plan is picked once a day from the weak-topic scores and kept in day.plan, so it stays put all day. */
+const CORE=[
+  {k:"anki",  t:"anki", min:15, done:d=>(d.h||[]).includes("anki")||!!(d.ak&&d.ak.decks&&d.ak.decks.length&&d.ak.due===0)},
+  {k:"read",  t:"read", min:20, done:d=>(d.h||[]).includes("read")||(d.rd||0)>0},
+  {k:"check", t:"exam question", min:10, done:d=>(d.w||0)>0},
+];
+const findUnit=(sid,file)=>DB.subj[sid]&&DB.subj[sid].units.find(u=>u.file===file);
+const planRead=p=>{ if(!p||!p.read) return null; const u=findUnit(p.read.sid,p.read.file); return u&&readList(u,p.read.sid).find(i=>i.id===p.read.id)||null; };
+const planQ=w=>{ if(!w) return null; const u=findUnit(w.sid,w.file); const q=u&&(u.written||[]).find(q=>q.id===w.id); return q?{...w,u,q}:null; };
+function pickQ(scores, rd, not){
+  const pr=(sid,q)=>{ const r=S.w[qk(sid,q.id)]; return !r?0:1+(r.best||0)/q.m; };
+  const best=(sid,qs)=>qs.filter(q=>(q.ms||q.bands||q.lk)&&q.id!==not).sort((a,b)=>pr(sid,a)-pr(sid,b))[0];
+  for (const x of scores){ const q=best(x.sid,(x.u.written||[]).filter(q=>q.s===x.sub)); if (q) return {sid:x.sid,file:x.u.file,id:q.id}; }
+  if (rd){ const u=findUnit(rd.sid,rd.file); if (u){ const it=planRead({read:rd});
+    const q=best(rd.sid,(u.written||[]).filter(q=>it&&it.s&&q.s===it.s))||best(rd.sid,u.written||[]); if (q) return {sid:rd.sid,file:u.file,id:q.id}; } }
+  return null;
+}
+function makePlan(scores){
+  const p={v:1, at:Date.now()};
+  const r=scores.find(x=>x.rd&&rdVal(x.rd)<2);       // weakest topic whose section isn't read yet
+  if (r) p.read={sid:r.sid,file:r.u.file,id:r.rd.id};
+  else { // nothing weak: next unread section, a different subject each day
+    const sids=DB.subjects.map(s=>s.id).filter(id=>DB.subj[id]&&DB.subj[id].reading), n=Math.floor(Date.now()/864e5);
+    for (let i=0;i<sids.length&&!p.read;i++){ const sid=sids[(n+i)%sids.length];
+      for (const u of DB.subj[sid].units){ const it=readList(u,sid).find(x=>rdVal(x)<1); if (it){ p.read={sid,file:u.file,id:it.id}; break; } } } }
+  p.w=pickQ(scores, p.read);
+  return p;
+}
+function knowList(x){   // "you should know": cards you pressed Again/Hard on + markscheme points you missed
+  if (!x) return [];
+  return [...new Set([...x.terms.map(t=>fmt(t)), ...x.ms.map(t=>fmt(t))])].slice(0,12);
+}
+async function todayPage(){
+  setSubjectTheme(""); $("#where").textContent="";
+  const scores=await topicScores();
+  const d=dayRec();
+  if (!d.plan || (d.plan.read&&!planRead(d.plan)) || (d.plan.w&&!planQ(d.plan.w))){ d.plan=makePlan(scores); d.t=Date.now(); DIRTY.add("_me"); save(); }
+  const P=d.plan, it=planRead(P), W=planQ(P.w), T=S.timer;
+  const ok=Object.fromEntries(CORE.map(c=>[c.k,c.done(d)])), done=CORE.filter(c=>ok[c.k]).length;
+  const weakOf=(sid,file,sub)=>scores.find(x=>x.sid===sid&&x.u.file===file&&x.sub===sub);
+  const days=[...Array(30)].map((_,i)=>{ const x=new Date(); x.setDate(x.getDate()-29+i); const sc=dayScore(S.day&&S.day[dayKey(x)]);
+    return `<i class="d ${sc>=1?"full":sc>=.66?"most":sc>=.33?"part":sc>0?"thin":""}"></i>`; }).join("");
+  const st=streak(), dot=sid=>{ const s=DB.subjects.find(z=>z.id===sid); return `<i class="sd" style="background:${s?s.color:"#888"}"></i>`; };
+  const box=k=>`<input type="checkbox" data-h="${k}" ${ok[k]?"checked":""} ${k==="check"?"disabled":""}>`;
+
+  // anki
+  const A=d.ak, akT=`<div class="task ${ok.anki?"ok":""}"><label class="th2">${box("anki")}<b>anki reviews</b><em>~15 min</em></label>
+    <p class="small mute">${A?`${A.r} done today · ${A.due?A.due+" still due":"nothing due"}`:"do today's reviews in anki"}</p></div>`;
+  // read
+  const wk=it&&weakOf(it.sid,it.u.file,it.s), know=knowList(wk), rv=it?rdVal(it):0;
+  const rdT=`<div class="task ${ok.read?"ok":""}"><label class="th2">${box("read")}<b>read</b><em>~20 min</em></label>
+    ${it?`<p class="tt">${dot(it.sid)}<a href="#/${it.sid}/u/${it.u.file}/reading">${it.s&&!/\.0$/.test(it.s)?esc(it.s)+" ":""}${esc(it.t)}</a></p>
+      ${rdSource(it)?`<p class="small" style="margin:4px 0 0">${rdSource(it)}</p>`:""}${it.kg?`<div class="kgs">${rdKognity(it)}</div>`:""}
+      ${wk?`<p class="small mute" style="margin:6px 0 0">why: ${esc(weakWhy(wk))}</p>`:""}
+      ${know.length?`<div class="know"><p class="lab">you should know</p><ul>${know.map(t=>`<li>${t}</li>`).join("")}</ul></div>`:""}
+      <div class="seg">${[1,2].map(n=>`<button data-rv="${n}" class="${rv===n?"on":""}">${RD_LABELS[n]}</button>`).join("")}</div>`
+     :`<p class="small mute">everything's read: re-read a weak topic or open any Textbook page</p>`}</div>`;
+  // check
+  const wr=W&&S.w[qk(W.sid,W.id)];
+  const ckT=`<div class="task ${ok.check?"ok":""}"><label class="th2">${box("check")}<b>exam question</b><em>~10 min</em></label>
+    ${W?`<p class="tt">${dot(W.sid)}<span>${esc(W.q.s||"")} · ${W.q.m} marks${wr&&wr.n?` · best ${wr.best}/${W.q.m}`:""}</span></p>
+      <p class="small" style="margin:4px 0 8px">${esc(String(W.q.q).replace(/<[^>]+>/g,"").slice(0,170))}${String(W.q.q).length>170?"…":""}</p>
+      <button class="btn sm" data-go="#/${W.sid}/u/${W.file}/written/${encodeURIComponent(W.id)}">${ok.check?"another go":"start"} →</button>`
+     :`<p class="small mute">no exam question found</p>`}</div>`;
+
+  // got more time?
+  const more=scores.filter(x=>!(it&&x.sid===it.sid&&x.u.file===it.u.file&&x.sub===it.s)).slice(0,3);
+  const q2=pickQ(scores.slice(1), null, W&&W.id), Q2=planQ(q2), wu=scores[0];
+  const extra=[
+    ...more.map(x=>weakRows([x])),
+    Q2?`<button class="wrow" data-go="#/${Q2.sid}/u/${Q2.file}/written/${encodeURIComponent(Q2.id)}">${dot(Q2.sid).replace("sd","")}<span>another exam question: ${esc(Q2.q.s||Q2.u.name)}</span><em style="color:var(--ink2)">${Q2.q.m} marks</em></button>`:"",
+    wu?`<button class="wrow" data-go="#/${wu.sid}/u/${wu.u.file}">${dot(wu.sid).replace("sd","")}<span>quick quiz: ${esc(wu.u.name)}</span><em style="color:var(--ink2)">unit page</em></button>`:"",
+  ].join("");
+
+  app.innerHTML=`${subjectSwitcher(true)}
+  <header class="th"><h1>today</h1><span class="date">${new Date().toLocaleDateString("en-GB",{weekday:"short",day:"numeric",month:"short"}).toLowerCase()}</span></header>
+  <div class="tgrid">
+   <section><h2>about 45 min <span>${done}/${CORE.length}</span></h2>
+    <div class="tasks">${akT}${rdT}${ckT}</div>
+    <div class="streak"><span class="dots">${days}</span><b class="${st?"on":""}">${st?st+"-day streak":"no streak"}</b></div>
+   </section>
+   <section>
+    ${extra?`<h2>got more time?</h2><div class="panel" id="more">${extra}</div>`:""}
+    <h2 style="margin-top:18px">focus</h2>
+    <div class="panel focus">${dial(d.min||0,45,"min today")}
+     <div class="fctl">${T?`<span class="tleft" id="tleft"></span><button class="btn ghost sm" id="tstop">stop</button>`
+       :`<div class="row">${[25,50].map(m=>`<button class="btn sm" data-m="${m}">${m} min</button>`).join("")}</div>`}</div></div>
+    <h2 style="margin-top:18px">weakest right now</h2><div class="panel" id="weak">${scores.length?weakRows(scores.slice(0,5)):`<span class="mute small">nothing weak yet: do some anki, quizzes or exam questions</span>`}</div>
+    <h2 style="margin-top:18px">anki</h2><div class="panel" id="anki"></div>
+   </section>
+  </div>
+  <p class="foot">${window.claude?"":`<button id="syncb"><span id="syncst">${ghLabel()}</span></button> · `}<button id="bkp">backup</button></p>`;
+  app.querySelectorAll("[data-s]").forEach(b=>b.onclick=()=>go(b.dataset.s==="today"?"#/today":"#/"+b.dataset.s));
+  app.querySelectorAll("[data-h]").forEach(b=>b.onchange=()=>{ const r=dayRec(); r.h=r.h||[]; if(b.checked){ if(!r.h.includes(b.dataset.h)) r.h.push(b.dataset.h);} else r.h=r.h.filter(x=>x!==b.dataset.h); r.t=Date.now(); DIRTY.add("_me"); save(); todayPage(); });
+  app.querySelectorAll("[data-rv]").forEach(b=>b.onclick=()=>{ const v=+b.dataset.rv; if (rdVal(it)<v) bump("rd"); S.rd[it.key]={v,t:Date.now()}; save(); const y=scrollY; todayPage().then(()=>scrollTo(0,y)); });
+  bindGo(app);
+  app.querySelectorAll("[data-m]").forEach(b=>b.onclick=()=>{ const m=+b.dataset.m; S.timer={end:Date.now()+m*60000,len:m}; save(); todayPage(); });
+  const ts=$("#tstop"); if (ts) ts.onclick=()=>{ const T=S.timer; if(T){ const m=Math.floor((Date.now()-(T.end-T.len*60000))/60000); if(m>0) bump("min",m); } S.timer=null; save(); todayPage(); };
+  $("#bkp").onclick=backupBox; { const sb=$("#syncb"); if (sb) sb.onclick=syncBox; }
+  timerTick(); akPanel();
+}
+/* ---------- anki: talks to the AnkiConnect add-on on the laptop (127.0.0.1:8765) ----------
+   Reads review counts into today (synced to the phone through the gist like the rest of "_me"),
+   and sends the site's flashcards into IB::<subject>::<unit> decks. A hidden Key field stops duplicates. */
+const AK_URL="http://127.0.0.1:8765", AK_MODEL="IB Revision", AK_LS="ibRevision_anki";
+const akLinked=()=>localStorage.getItem(AK_LS)==="1";
+const akPhone=()=>matchMedia("(pointer:coarse)").matches && !akLinked();
+let akBusy=false, akLast=0;
+async function ak(action, params={}, ms=8000){
+  const c=new AbortController(), tm=setTimeout(()=>c.abort(),ms);
+  try{ const r=await fetch(AK_URL,{method:"POST",body:JSON.stringify({action,version:6,params}),signal:c.signal});
+    const j=await r.json(); if (j.error) throw new Error(j.error); return j.result; }
+  finally{ clearTimeout(tm); }
+}
+async function akRead(){
+  // only the site's own IB::<subject> decks: other decks (e.g. Russian) stay in Anki and off the site
+  const top=(await ak("deckNames")).filter(n=>/^IB::[^:]+$/.test(n));
+  const st=top.length?await ak("getDeckStats",{decks:top}):{};
+  const decks=Object.values(st).map(x=>({n:x.name.replace(/^IB::/,""), full:x.name, due:(x.review_count||0)+(x.learn_count||0), nw:x.new_count||0}));
+  // a deck with no reviews in 14 days counts as paused: shown, but left out of "due" and the habit
+  for (const x of decks) if (x.due) x.off=!(await ak("findCards",{query:`deck:"${x.full.replace(/"/g,'\\"')}" rated:14`})).length;
+  decks.sort((a,b)=>(a.off?1:0)-(b.off?1:0)||b.due-a.due||a.n.localeCompare(b.n));
+  const r=top.length?(await ak("findCards",{query:`deck:IB rated:1`})).length:0;   // IB cards reviewed today
+  const d=dayRec(); d.ak={r, due:decks.filter(x=>!x.off).reduce((a,x)=>a+x.due,0), decks, t:Date.now()}; d.t=Date.now();
+  try{ S.akw=await akWeak(); }catch(e){}
+  DIRTY.add("_me"); save(); akLast=Date.now();
+}
+// site cards you pressed Again (1) or Hard (2) on in the last 7 days, by the card's site key
+async function akWeak(){
+  const [a,h]=await Promise.all([1,2].map(n=>ak("findNotes",{query:`"note:${AK_MODEL}" rated:7:${n}`})));
+  const ids=[...new Set([...a,...h])], byId={};
+  for (let i=0;i<ids.length;i+=500) for (const n of await ak("notesInfo",{notes:ids.slice(i,i+500)},30000)) byId[n.noteId]=n.fields.Key&&n.fields.Key.value;
+  const again=a.map(i=>byId[i]).filter(Boolean), A=new Set(again);
+  return {t:Date.now(), again, hard:h.map(i=>byId[i]).filter(k=>k&&!A.has(k))};
+}
+const ago=t=>{ const m=Math.round((Date.now()-t)/60000); return m<1?"just now":m<60?m+" min ago":Math.round(m/60)+"h ago"; };
+function akPanel(){
+  const el=$("#anki"); if (!el) return;
+  const A=dayRec().ak;
+  const rows=A&&A.decks.length ? A.decks.map(x=>`<div class="wrow" style="${x.off?"opacity:.45":""}"><i style="background:${x.off?"#666":x.due?"#2a78d6":"#4fd5c2"}"></i><span>${esc(x.n)}</span><em class="${x.due&&!x.off?"":"ok"}">${x.off?"paused":x.due?x.due+" due":"done"}${x.nw&&!x.off?" · "+x.nw+" new":""}</em></div>`).join("") : "";
+  const head=A?`<p class="small mute" style="margin:0 0 6px">${A.r} reviewed today · ${A.due?A.due+" still due":"all clear"} · ${ago(A.t)}</p>`:"";
+  const btns=akPhone()?`<p class="small mute" style="margin:6px 0 0">updates when the site is open on your laptop with anki running</p>`
+    : akLinked()?`<div class="row" style="margin-top:8px"><button class="btn ghost sm" id="akr">refresh</button><button class="btn ghost sm" id="aks">send site cards</button></div>`
+    : `<div class="row" style="margin-top:8px"><button class="btn sm" id="akc">connect anki</button></div>`;
+  el.innerHTML=(head+rows)||(akLinked()?`<span class="mute small">…</span>`:""); el.insertAdjacentHTML("beforeend",btns);
+  const c=$("#akc"); if (c) c.onclick=akConnect;
+  const r=$("#akr"); if (r) r.onclick=()=>akRefresh(true);
+  const s=$("#aks"); if (s) s.onclick=akSendBox;
+  if (!akPhone() && Date.now()-akLast>60000) akRefresh(false);   // on a laptop, quietly look for Anki: no click needed
+}
+async function akRefresh(loud){
+  if (akBusy) return; akBusy=true;
+  if (loud){ try{ await ak("sync",{},60000); }catch(e){} }   // pull in reviews done on the phone
+  try{ await akRead(); localStorage.setItem(AK_LS,"1"); }catch(e){ akLast=Date.now(); if (loud) toast("anki isn't open"); akBusy=false; return; }
+  akBusy=false; if ($("#anki")) todayPage();
+}
+async function akConnect(){
+  toast("check anki for a popup");
+  try{ const p=await ak("requestPermission",{},60000);
+    if (!p||p.permission!=="granted") return toast("anki said no");
+    localStorage.setItem(AK_LS,"1"); toast("anki connected"); akRefresh(true);
+  }catch(e){ toast("open anki (with AnkiConnect) on this laptop first"); }
+}
+async function akCards(sid){   // every site flashcard for one subject, shaped as Anki notes
+  const sub=await loadSubject(sid), s=DB.subjects.find(x=>x.id===sid), clean=t=>String(t).replace(/::/g,":").trim();
+  const tag=t=>String(t).replace(/[\s:"]+/g,"_");
+  return sub.units.flatMap(u=>deck(u,sid).map(c=>({key:c.key, deck:`IB::${clean(s.name)}::${clean((u.code?u.code+" ":"")+u.name)}`,
+    tags:["ib-revision", `ib::${sid}::${tag(c.s||u.code||u.file)}`],
+    f:{Front:fmt(c.f), Back:fmt(c.b), Where:esc(`${s.name} · ${u.code||""} ${c.s||""}`.trim()), Key:c.key}})));
+}
+async function akSendBox(){
+  const counts={}; for (const s of DB.subjects) counts[s.id]=(await akCards(s.id)).length;
+  const m=document.createElement("div"); m.className="modal";
+  m.innerHTML=`<div class="card"><h2>send site cards to anki</h2>
+    <p class="small mute">Goes into IB::subject::unit decks. Sending again only adds new cards and updates changed ones. Your Anki progress is kept.</p>
+    <div class="stack">${DB.subjects.map(s=>`<label class="small" style="display:flex;gap:8px;align-items:center;margin:6px 0"><input type="checkbox" data-sid="${s.id}" checked> ${esc(s.name)} <span class="mute">· ${counts[s.id]} cards</span></label>`).join("")}</div>
+    <p class="small mute" id="akp" style="min-height:1.4em"></p>
+    <div class="row" style="justify-content:flex-end"><button class="btn ghost sm" data-n>cancel</button><button class="btn sm" data-y>send</button></div></div>`;
+  document.body.appendChild(m);
+  m.querySelector("[data-n]").onclick=()=>m.remove();
+  m.querySelector("[data-y]").onclick=async e=>{
+    const sids=[...m.querySelectorAll("[data-sid]:checked")].map(x=>x.dataset.sid); if (!sids.length) return;
+    e.target.disabled=true; m.querySelector("[data-n]").disabled=true;
+    const say=t=>{ m.querySelector("#akp").textContent=t; };
+    try{ const n=await akSend(sids,say); say(`${n.add} added · ${n.upd} updated · ${n.same} already there${n.fail?" · "+n.fail+" failed":""}`);
+      m.querySelector("[data-n]").disabled=false; m.querySelector("[data-n]").textContent="close"; akRefresh(false);
+    }catch(err){ say("stopped: "+err.message); e.target.disabled=false; m.querySelector("[data-n]").disabled=false; }
+  };
+}
+async function akSend(sids, say){
+  say("checking anki…");
+  if (!(await ak("modelNames")).includes(AK_MODEL)) await ak("createModel",{modelName:AK_MODEL, inOrderFields:["Front","Back","Where","Key"],
+    css:".card{font-family:system-ui,sans-serif;font-size:20px;line-height:1.45;text-align:center;color:#1c1c1c;background:#fff;padding:12px}.where{font-size:12px;color:#888;margin-top:16px}.nightMode .card,.card.nightMode{color:#eee;background:#1e1e1e}",
+    cardTemplates:[{Name:"Card 1", Front:"{{Front}}", Back:"{{FrontSide}}<hr id=answer>{{Back}}<div class=where>{{Where}}</div>"}]});
+  const want=[]; for (const sid of sids) want.push(...await akCards(sid));
+  say("reading what's already in anki…");
+  const ids=await ak("findNotes",{query:`"note:${AK_MODEL}"`}), have={};
+  for (let i=0;i<ids.length;i+=500) for (const n of await ak("notesInfo",{notes:ids.slice(i,i+500)},30000)) have[n.fields.Key.value]=n;
+  const add=[], upd=[], retag={}; let same=0;
+  for (const c of want){ const h=have[c.key];
+    if (!h){ add.push(c); continue; }
+    for (const t of c.tags) if (!(h.tags||[]).includes(t)) (retag[t]=retag[t]||[]).push(h.noteId);
+    if (["Front","Back","Where"].some(f=>h.fields[f].value!==c.f[f])) upd.push({id:h.noteId,fields:c.f}); else same++; }
+  for (const [t,ns] of Object.entries(retag)) await ak("addTags",{notes:ns, tags:t},60000);
+  for (const d of new Set(add.map(c=>c.deck))) await ak("createDeck",{deck:d});
+  let fail=0;
+  for (let i=0;i<add.length;i+=200){ say(`adding ${Math.min(i+200,add.length)}/${add.length}…`);
+    const res=await ak("addNotes",{notes:add.slice(i,i+200).map(c=>({deckName:c.deck, modelName:AK_MODEL, fields:c.f, tags:c.tags, options:{allowDuplicate:true}}))},60000);
+    fail+=res.filter(x=>x==null).length; }
+  for (let i=0;i<upd.length;i+=200){ say(`updating ${Math.min(i+200,upd.length)}/${upd.length}…`);
+    await ak("multi",{actions:upd.slice(i,i+200).map(n=>({action:"updateNoteFields",params:{note:n}}))},60000); }
+  say("syncing to ankiweb…"); try{ await ak("sync",{},60000); }catch(e){}
+  return {add:add.length-fail, upd:upd.length, same, fail};
+}
+
+/* ---------- backup: a copyable code holding all progress ---------- */
+function backupBox(){
+  const {timer, ...keep}=S, code=JSON.stringify({v:1, at:Date.now(), S:keep});
+  const m=document.createElement("div"); m.className="modal";
+  m.innerHTML=`<div class="card"><h2>backup</h2><textarea class="ans" id="bkt" style="min-height:120px;font-size:12px">${esc(code)}</textarea>
+    <div class="row" style="justify-content:space-between;margin-top:12px"><button class="btn ghost sm" data-n>close</button><span class="row"><button class="btn ghost sm" data-r>restore</button><button class="btn sm" data-c>copy</button></span></div></div>`;
+  document.body.appendChild(m);
+  const ta=m.querySelector("#bkt");
+  m.querySelector("[data-n]").onclick=()=>m.remove();
+  m.querySelector("[data-c]").onclick=async()=>{ ta.select(); try{ await navigator.clipboard.writeText(ta.value); toast("copied"); }catch(e){ toast("select all and copy"); } };
+  m.querySelector("[data-r]").onclick=()=>{
+    if (ta.value===code){ ta.value=""; ta.placeholder="paste a backup here, then tap restore"; ta.focus(); return; }
+    let B; try{ B=JSON.parse(ta.value.trim()); }catch(e){ return toast("that isn't a backup"); }
+    if (!B||!B.S) return toast("that isn't a backup");
+    const ids=new Set([...DB.subjects.map(s=>s.id)]);
+    for (const sid of ids){ const p=sid+":", pick=x=>Object.fromEntries(Object.entries(B.S[x]||{}).filter(([k])=>k.startsWith(p)));
+      mergeIn(sid,{q:pick("q"),w:pick("w"),fc:pick("fc"),p1:(B.S.p1||{})[sid]||null,rs:0}); DIRTY.add(sid); }
+    mergeIn("_me",{day:B.S.day||{}}); DIRTY.add("_me");
+    save(); m.remove(); toast("restored"); route();
+  };
+}
+/* ---------- home ---------- */
+function subjectSwitcher(onToday){
+  return `<div class="subjs"><button class="subj ${onToday?"on":""}" data-s="today">today</button>${DB.subjects.map(s=>`<button class="subj ${!onToday&&s.id===S.subj?"on":""}" data-s="${s.id}"><i style="background:${s.color||"var(--acc)"}"></i>${esc(s.name)}${s.level?` <span class="mute">${esc(s.level)}</span>`:""}</button>`).join("")}</div>`;
+}
+function home(tab){
+  const sid = S.subj, M = SUB.meta;
+  if (S.tab[sid]!==tab){ S.tab[sid]=tab; save(); }
+  const all = SUB.units.flatMap(practiceItems), st = stats(sid, all);
+  app.innerHTML = `${subjectSwitcher()}
+  <div class="hello"><h1>${esc(M.name)}${M.level?` <span class="mute" style="font-weight:500">${esc(M.level)}</span>`:""}</h1>
+    ${M.tagline?`<p class="mute">${esc(M.tagline)}</p>`:""}
+    <div class="row small mute" style="margin-top:8px"><span>${plural(all.length,"practice question")}</span><span>·</span><span>${st.tried} tried</span>${st.pct!=null?`<span>·</span><span>${st.pct}% correct</span>`:""}</div>
+  </div>
+  ${(M.links||[]).length?`<div class="tools" style="margin-bottom:14px">${M.links.map(l=>`<a class="tool" href="${esc(l.href)}" target="_blank" rel="noopener"><b>${esc(l.t)}</b><span>${esc(l.d||"")}</span></a>`).join("")}</div>`:""}
+  <div id="wk"></div>
+  <div class="tabs"><button data-tab="topics" class="${tab==="topics"?"on":""}">Topics</button><button data-tab="exam" class="${tab==="exam"?"on":""}">Exam content</button></div>
+  <div id="pane"></div>
+  <p class="foot"><button id="rst">Reset ${esc(M.name)} progress</button></p>`;
+  app.querySelectorAll("[data-s]").forEach(b=>b.onclick=()=>go(b.dataset.s==="today"?"#/today":"#/"+b.dataset.s));
+  app.querySelectorAll("[data-tab]").forEach(b=>b.onclick=()=>go("#/"+sid+(b.dataset.tab==="exam"?"/exam":"/topics")));
+  topicScores([sid]).then(w=>{ const el=$("#wk"); if (!el||!w.length) return;
+    el.innerHTML=`<div class="sec"><h2>Weakest right now</h2></div><div class="panel" style="margin-bottom:14px">${weakRows(w.slice(0,5))}</div>`; bindGo(el); });
+  $("#rst").onclick=()=>confirmBox(`Reset all saved quiz scores, written answers and flashcards for ${M.name}? Your Paper 1 questions are kept.`,()=>{
+    for (const k of Object.keys(S.q)) if (k.startsWith(sid+":")) delete S.q[k];
+    for (const k of Object.keys(S.w)) if (k.startsWith(sid+":")) delete S.w[k];
+    for (const k of Object.keys(S.fc)) if (k.startsWith(sid+":")) delete S.fc[k];
+    S.rs=S.rs||{}; S.rs[sid]=Date.now();
+    save(); route();
+  },"Reset");
+  const pane = $("#pane");
+  if (tab==="topics"){
+    pane.innerHTML = `<div class="sec"><h2>${esc(M.unitLabel||"Topics")}</h2></div><div class="units">${SUB.units.map(u=>{
+      const s = stats(sid, practiceItems(u));
+      return `<button class="unit" data-u="${u.file}"><span class="n">${esc(u.code||"")}</span><h3>${esc(u.name)}</h3><span class="d">${esc(u.blurb||"")}</span>
+        <span class="m"><span class="meter"><i style="width:${s.mast}%"></i></span><span>${s.total?`${s.mastered}/${s.total} secure`:"Notes only"}${s.pct!=null?` · <span class="dot ${dotCls(s.pct)}"></span>${s.pct}%`:""}</span></span></button>`;}).join("")}</div>`;
+    pane.querySelectorAll("[data-u]").forEach(b=>b.onclick=()=>go(`#/${sid}/u/${b.dataset.u}`));
+  } else examPane(pane);
+  scrollTo(0,0);
+}
+
+function examPane(pane){
+  const sid=S.subj, M=SUB.meta, E=M.exam||{}, secs=E.sections||[];
+  const calcs = SUB.units.flatMap(u=>u.calc||[]), wr = SUB.units.flatMap(u=>u.written||[]), mcq = SUB.units.flatMap(u=>u.mcq||[]);
+  const terms = SUB.units.reduce((a,u)=>a+allTerms(u).length,0);
+  const p1 = (S.p1[sid]||{qs:[]}).qs.length;
+  const flags = SUB.units.reduce((a,u)=>a+(u.flags||[]).length,0) + (M.flags||[]).length;
+  const T = {
+    p1:   `<button class="tool hot" data-x="p1"><b>${esc((E.p1&&E.p1.title)||"Paper 1 pre-release")}</b><span>${p1?plural(p1,"question")+" added":"Add your own questions and write answers"}</span></button>`,
+    calc: calcs.length?`<button class="tool" data-x="calc"><b>All calculations</b><span>${calcs.length}</span></button>`:"",
+    mixed: mcq.length?`<button class="tool" data-x="mixed"><b>Mixed quiz</b><span>20 · every unit</span></button>`:"",
+    written: wr.length?`<button class="tool" data-x="written"><b>All exam questions</b><span>${wr.length}</span></button>`:"",
+    glossary: terms?`<button class="tool" data-x="glossary"><b>Glossary</b><span>${terms}</span></button>`:"",
+    print: wr.length?`<button class="tool" data-x="print"><b>Print a paper</b><span>pick units · markscheme</span></button>`:"",
+    gaps: flags?`<button class="tool" data-x="gaps"><b>Gaps in my notes</b><span>${flags}</span></button>`:""
+  };
+  pane.innerHTML = `<div class="sec"><h2>Exam content</h2></div><div class="tools">${[...secs,"print"].map(s=>T[s]||"").join("")}</div>
+   ${(E.papers||[]).length?`<div class="sec"><h2>The papers</h2>${E.papersSource?`<span class="mute">${esc(E.papersSource)}</span>`:""}</div><div class="card" style="overflow-x:auto"><table><tr><th>Paper</th><th>Time</th><th>Marks</th><th>What's in it</th></tr>${E.papers.map(p=>`<tr><td><b>${esc(p.paper)}</b></td><td>${esc(p.time||"")}</td><td>${esc(p.marks||"")}</td><td>${fmt(p.what||"")}</td></tr>`).join("")}</table></div>`:""}
+   ${(E.tips||[]).length?`<div class="sec"><h2>Exam technique from your notes</h2></div><div class="card"><ul class="npts" style="margin:0">${E.tips.map(t=>`<li>${fmt(t)}</li>`).join("")}</ul></div>`:""}`;
+  pane.querySelectorAll("[data-x]").forEach(b=>b.onclick=()=>{
+    const x=b.dataset.x;
+    if (x==="mixed"){ quitTo="#/"+sid+"/exam"; return runQuiz(shuffle(mcq).slice(0,20),"Mixed quick-fire",()=>examPane(pane)); }
+    go(`#/${sid}/exam/${x}`);
+  });
+}
+
+/* ---------- topic page ---------- */
+function smartPick(sid, items, n){
+  const pr = q => { const r=S.q[sid+":"+q.id]; return !r ? 1 : (r.last ? 2 : 0); };
+  return shuffle(items).sort((a,b)=>pr(a)-pr(b)).slice(0,n);
+}
+function topicPage(u){
+  const sid=S.subj, base=`#/${sid}/u/${u.file}`, items=practiceItems(u), st=stats(sid,items);
+  const nCards=deck(u).length, nW=(u.written||[]).length, nC=(u.calc||[]).length, rdl=readList(u), rdn=rdl.filter(x=>rdVal(x)>=2).length;
+  app.innerHTML = `<button class="back" id="bk">← ${esc(SUB.meta.name)}</button>
+  <div class="thead"><div class="code">${esc(SUB.meta.unitWord||"Unit")} ${esc(u.code||"")}</div><h1>${esc(u.name)}</h1>
+   ${u.blurb?`<p class="mute">${esc(u.blurb)}</p>`:""}
+   ${items.length?`<div class="meter" style="margin-top:12px"><i style="width:${st.mast}%"></i></div>
+   <div class="hint" style="margin-top:4px">${st.mastered}/${st.total} questions secure</div>`:""}</div>
+  <div class="tools">
+   <button class="tool" data-t="notes"><b>Read</b></button>
+   ${rdl.length?`<button class="tool" data-t="reading"><b>Textbook</b><span>${rdn}/${rdl.length} sections read</span></button>`:""}
+   ${nCards?`<button class="tool" data-t="flashcards"><b>Flashcards</b><span>${plural(nCards,"card")}</span></button>`:""}
+   ${items.length?`<button class="tool hot" data-t="quiz"><b>Quick quiz</b><span>10 · mistakes first</span></button>`:""}
+   ${nW?`<button class="tool" data-t="written"><b>${esc(SUB.meta.writtenLabel||"Exam questions")}</b><span>${nW}</span></button>`:""}
+   ${nC?`<button class="tool" data-t="calc"><b>Calculations</b><span>${nC}</span></button>`:""}
+  </div>
+  ${u.tip?`<div class="card" style="margin-top:14px"><p class="lab">tip</p><p style="margin:0">${fmt(u.tip)}</p></div>`:""}
+  ${(u.flags||[]).length?`<details class="flags" style="margin-top:18px"><summary><b>Gaps in your notes (${u.flags.length})</b></summary><ul>${u.flags.map(f=>`<li>${fmt(f)}</li>`).join("")}</ul></details>`:""}`;
+  $("#bk").onclick=()=>go("#/"+sid+"/topics");
+  const again = () => topicPage(u);
+  app.querySelectorAll("[data-t]").forEach(b=>b.onclick=()=>{
+    const t=b.dataset.t; quitTo=base;
+    if (t==="quiz") return runQuiz(smartPick(sid, items, 10), u.name+" · Quick quiz", again);
+    go(base+"/"+t);
+  });
+  scrollTo(0,0);
+}
+
+/* ---------- quiz (multiple choice + calculation) ---------- */
+let R=null;
+function runQuiz(items, title, again){
+  if (!items.length) return toast("No questions here yet");
+  R={items,title,again,i:0,score:0,log:[]};
+  drawQ();
+}
+function quizHead(){
+  const n=R.items.length;
+  return `<div class="playhead"><button class="x" id="quit" aria-label="Quit">✕</button><div class="meter"><i style="width:${R.i/n*100}%"></i></div><span class="pill">${R.i+1}/${n}</span><span class="pill">✓ ${R.score}</span></div>`;
+}
+function bindQuit(){ $("#quit").onclick=()=>confirmBox("Leave this quiz? Answers so far are saved.",()=>{ R=null; quitTo?go(quitTo):route(); },"Leave"); }
+function drawQ(){
+  const it=R.items[R.i], u=SUB.units.find(x=>x.file===it.unit), sub=(u.subtopics||[]).find(s=>s.id===it.s);
+  const tag=`<div class="row"><span class="tag acc">${esc(it.s||u.code)}</span><span class="tag">${esc(sub?sub.title:u.name)}</span>${it.m?`<span class="tag">${it.m} marks</span>`:""}</div>`;
+  const ctx = it.ctx?`<div class="ctx">${fmt(it.ctx)}</div>`:"";
+  if (it.kind==="calc"){
+    app.innerHTML=`${quizHead()}<div class="card">${tag}${ctx}<div class="qtext">${fmt(it.q)}</div>
+      <div class="calcin"><input class="in" id="in" inputmode="decimal" placeholder="Your answer" autocomplete="off">${it.u?`<span class="unitlbl">${esc(it.u)}</span>`:""}</div>
+      <div id="fb"></div><div class="actions"><span class="hint">Work it out on paper, then type the final number.</span><span class="row"><button class="btn ghost" id="skip">Show answer</button><button class="btn" id="sub">Check</button></span></div></div>`;
+    bindQuit();
+    const inp=$("#in"); inp.focus();
+    inp.onkeydown=e=>{ if(e.key==="Enter") $("#sub")&&$("#sub").click(); };
+    $("#sub").onclick=()=>{ const v=parseFloat(inp.value.replace(/[,£$€%\s]/g,"")); if(isNaN(v)) return inp.focus(); calcAnswer(it,v); };
+    $("#skip").onclick=()=>calcAnswer(it,null);
+    return;
+  }
+  const order = it.keep ? it.o.map((_,k)=>k) : shuffle(it.o.map((_,k)=>k));
+  R.order=order;
+  app.innerHTML=`${quizHead()}<div class="card">${tag}${ctx}<div class="qtext">${fmt(it.q)}</div>
+    <div class="opts">${order.map((k,ix)=>`<button class="opt" data-k="${k}"><span class="k">${L[ix]}</span><span>${fmt(it.o[k])}</span></button>`).join("")}</div>
+    <div id="fb"></div><div class="actions"><span class="hint">Tip: keys A–D, Enter for next</span><button class="btn" id="nx" style="display:none">${R.i+1<R.items.length?"Next →":"See results →"}</button></div></div>`;
+  bindQuit();
+  app.querySelectorAll(".opt").forEach(b=>b.onclick=()=>mcqAnswer(+b.dataset.k));
+  $("#nx").onclick=nextQ;
+  document.onkeydown=e=>{ if(!R||R.items[R.i]!==it) return; const ix=L.indexOf(e.key.toUpperCase()); if(ix>=0&&ix<order.length&&!R.locked) mcqAnswer(order[ix]); else if(e.key==="Enter"&&R.locked) nextQ(); };
+  R.locked=false;
+}
+function mcqAnswer(k){
+  if (R.locked) return; R.locked=true;
+  const it=R.items[R.i], ok=k===it.a;
+  app.querySelectorAll(".opt").forEach(b=>{ b.disabled=true; const kk=+b.dataset.k; if(kk===it.a) b.classList.add("ok"); else if(kk===k) b.classList.add("bad"); });
+  if (ok) R.score++; { const p=app.querySelectorAll(".playhead .pill"); if(p[1]) p[1].textContent="✓ "+R.score; }
+  R.log.push({it,ok,k}); record(S.subj,it,ok);
+  $("#fb").innerHTML=`<div class="fb ${ok?"good":"no"}"><h4>${ok?"✓ Correct":"✗ Not quite"}</h4>${it.w?`<p>${fmt(it.w)}</p>`:""}</div>`;
+  $("#nx").style.display=""; $("#nx").focus();
+}
+function calcAnswer(it,v){
+  if (R.locked) return; R.locked=true;
+  const tol = it.tol ?? Math.max(0.01, Math.abs(it.ans)*0.01);
+  const ok = v!=null && Math.abs(v-it.ans) <= tol;
+  if (ok) R.score++; { const p=app.querySelectorAll(".playhead .pill"); if(p[1]) p[1].textContent="✓ "+R.score; }
+  R.log.push({it,ok,v}); record(S.subj,it,ok);
+  $("#in").disabled=true;
+  $("#fb").innerHTML=`<div class="fb ${ok?"good":"no"}"><h4>${ok?"✓ Correct":"Answer: "+esc(it.ansText||it.ans)+(it.u?" "+esc(it.u):"")}</h4>
+    ${it.formula?`<div class="formula">${fmt(it.formula)}</div>`:""}
+    ${(it.steps||[]).length?`<p class="lab" style="margin-top:10px">Worked answer</p><ol class="steps">${it.steps.map(s=>`<li>${fmt(s)}</li>`).join("")}</ol>`:""}
+    ${it.w?`<p>${fmt(it.w)}</p>`:""}</div>`;
+  const a=$(".actions"); a.innerHTML=`<span class="hint">${ok?"":"Check each step against yours."}</span><button class="btn" id="nx">${R.i+1<R.items.length?"Next →":"See results →"}</button>`;
+  $("#nx").onclick=nextQ; $("#nx").focus();
+}
+function nextQ(){ R.i++; if (R.i<R.items.length) drawQ(); else results(); }
+function results(){
+  document.onkeydown=null;
+  const n=R.items.length, pct=Math.round(R.score/n*100);
+  const msg = pct>=90?"Excellent.":pct>=70?"Strong. Review the misses below.":pct>=50?"Solid base. Read the explanations and go again.":"Keep going: read the explanations, then retry.";
+  const by={}; R.log.forEach(l=>{ const k=l.it.s||"?"; by[k]=by[k]||{c:0,n:0}; by[k].n++; if(l.ok) by[k].c++; });
+  const miss=R.log.filter(l=>!l.ok);
+  app.innerHTML=`<div class="card" style="text-align:center"><span class="tag acc">${esc(R.title)}</span><div class="big">${pct}%</div><p style="font-weight:650;font-size:18px;margin:4px 0">${msg}</p><p class="mute">${R.score}/${n} correct</p>
+    <div class="row" style="justify-content:center;margin-top:14px"><button class="btn ghost" id="bk">Done</button><button class="btn" id="ag">Go again</button></div></div>
+    ${Object.keys(by).length>1?`<div class="sec"><h2>By section</h2></div><div class="card"><table><tr><th>Section</th><th>Score</th></tr>${Object.entries(by).sort().map(([k,v])=>`<tr><td>${esc(k)}</td><td><span class="dot ${dotCls(Math.round(v.c/v.n*100))}"></span>${v.c}/${v.n}</td></tr>`).join("")}</table></div>`:""}
+    ${miss.length?`<div class="sec"><h2>Review your misses</h2></div><div class="review">${miss.map(l=>`<div class="rv"><span class="tag acc">${esc(l.it.s||"")}</span><p style="font-weight:600;white-space:pre-line">${fmt(l.it.q)}</p>
+      <div class="a">✓ ${l.it.kind==="calc"?esc(l.it.ansText||l.it.ans)+(l.it.u?" "+esc(l.it.u):""):fmt(l.it.o[l.it.a])}</div>${l.it.w?`<p class="mute">${fmt(l.it.w)}</p>`:""}</div>`).join("")}</div>`:""}`;
+  const again=R.again, items=R.items, title=R.title;
+  $("#bk").onclick=()=>{ R=null; quitTo?go(quitTo):route(); };
+  $("#ag").onclick=()=>runQuiz(shuffle(items), title, again);
+  scrollTo(0,0);
+}
+
+/* ---------- revision notes (whole unit on one page, for reading) ---------- */
+function points(list){
+  return `<ul class="npts">${list.map(p=>Array.isArray(p)?`<li>${fmt(p[0])}${points(p[1])}</li>`:`<li>${fmt(p)}</li>`).join("")}</ul>`;
+}
+function blocks(list){
+  return list.map(b=>{
+    if (b.h) return `<h3 style="margin:16px 0 6px">${fmt(b.h)}</h3>`;
+    if (b.p) return `<p>${fmt(b.p)}</p>`;
+    if (b.box) return `<div class="fbox">${b.t?`<p class="lab">${esc(b.t)}</p>`:""}<p style="margin:0">${fmt(b.box)}</p></div>`;
+    if (b.table) return `<div style="overflow-x:auto;margin:10px 0"><table>${b.table.map((r,i)=>`<tr>${r.map(c=>i?`<td>${fmt(String(c))}</td>`:`<th>${fmt(String(c))}</th>`).join("")}</tr>`).join("")}</table></div>`;
+    if (b.img) return `<figure style="margin:12px 0"><img src="${b.img}" alt="${esc(b.cap||"")}" loading="lazy" style="max-width:100%;height:auto;border-radius:10px;background:#fff">${b.cap?`<figcaption class="hint">${esc(b.cap)}</figcaption>`:""}</figure>`;
+    return "";
+  }).join("");
+}
+function notesPage(u, focus){
+  const sid=S.subj, base=`#/${sid}/u/${u.file}`;
+  app.innerHTML=`<button class="back" id="bk">← ${esc(u.name)}</button>
+   <div class="thead"><div class="code">Revision notes · ${esc(SUB.meta.unitWord||"Unit")} ${esc(u.code||"")}</div><h1>${esc(u.name)}</h1></div>
+   <div class="ntoc">${(u.subtopics||[]).map(s=>`<button data-j="${esc(s.id)}">${esc(s.id)}</button>`).join("")}</div>
+   ${(u.subtopics||[]).map(s=>`<section class="card" id="s-${esc(s.id)}" style="margin-top:14px;scroll-margin-top:70px">
+     <div class="row between"><h2>${esc(s.id)} ${esc(s.title)}</h2>${s.hl?'<span class="tag warn">HL only</span>':""}</div>
+     ${s.intro?`<p class="mute">${fmt(s.intro)}</p>`:""}
+     ${(s.points||[]).length?points(s.points):""}
+     ${(s.blocks||[]).length?`<details class="more" ${(s.points||[]).length?"":"open"}><summary>Full notes</summary>${blocks(s.blocks)}</details>`:""}
+     ${(s.formulas||[]).length?`<div class="fbox"><p class="lab">Formulas</p>${s.formulas.map(f=>`<div><b>${esc(f[0])}</b> = <code>${esc(f[1])}</code>${f[2]?` <span class="mute small">${fmt(f[2])}</span>`:""}</div>`).join("")}</div>`:""}
+     ${(s.terms||[]).length?`<p class="lab" style="margin-top:14px">Key terms · tap to reveal</p><div class="terms">${s.terms.map(([a,b])=>`<button class="term"><b>${esc(a)}</b><span>${fmt(b)}</span></button>`).join("")}</div>`:""}
+     ${s.mistake?`<div class="warnbox"><b>Common mistake:</b> ${fmt(s.mistake)}</div>`:""}
+     ${(s.examples||[]).length?`<p class="lab" style="margin-top:14px">${esc(s.exLabel||"Examples from your notes")}</p>${points(s.examples)}`:""}
+     ${s.source?`<p class="hint" style="margin-top:12px">Source: ${esc(s.source)}</p>`:""}
+   </section>`).join("")}`;
+  $("#bk").onclick=()=>go(base);
+  app.querySelectorAll(".term").forEach(b=>b.onclick=()=>b.classList.toggle("on"));
+  app.querySelectorAll("[data-j]").forEach(b=>b.onclick=()=>document.getElementById("s-"+b.dataset.j).scrollIntoView({behavior:"smooth"}));
+  if (focus){ const el=document.getElementById("s-"+focus); if (el) setTimeout(()=>el.scrollIntoView(),30); } else scrollTo(0,0);
+}
+
+/* ---------- glossary ---------- */
+function allTerms(u){
+  const seen=new Set(), out=[];
+  (u.subtopics||[]).forEach(s=>(s.terms||[]).forEach(([a,b])=>{ const k=a.toLowerCase(); if(!seen.has(k)){ seen.add(k); out.push({t:a,d:b,s:s.id,u}); } }));
+  (u.glossary||[]).forEach(([a,b])=>{ const k=a.toLowerCase(); if(!seen.has(k)){ seen.add(k); out.push({t:a,d:b,s:"",u}); } });
+  return out;
+}
+function glossaryPage(units, label, back){
+  const list=units.flatMap(allTerms).sort((a,b)=>a.t.localeCompare(b.t));
+  app.innerHTML=`<button class="back" id="bk">← Back</button><div class="thead"><div class="code">Glossary</div><h1>${esc(label)}</h1><p class="mute">${plural(list.length,"term")}</p></div>
+    <input class="search" id="q" placeholder="Search terms and definitions…" autocomplete="off"><dl class="gl" id="gl"></dl>`;
+  const draw=q=>{ q=q.trim().toLowerCase();
+    const f=list.filter(x=>!q||x.t.toLowerCase().includes(q)||x.d.toLowerCase().includes(q));
+    $("#gl").innerHTML=f.length?f.map(x=>`<dt>${esc(x.t)}</dt><dd>${fmt(x.d)}${units.length>1||x.s?`<small>${esc(units.length>1?x.u.code+" · ":"")}${esc(x.s)}</small>`:""}</dd>`).join(""):`<dd class="mute">No matches.</dd>`; };
+  $("#q").oninput=e=>draw(e.target.value); draw("");
+  $("#bk").onclick=()=>go(back); scrollTo(0,0);
+}
+
+/* ---------- textbook reading: what to read per subtopic, and how far you got ---------- */
+const RD_LABELS=["not read","partly","read","re-read"];
+function readList(u, sid=S.subj){
+  const R=DB.subj[sid]&&DB.subj[sid].reading; if (!R||!R.units) return [];
+  return (R.units[u.file]||[]).map(x=>({...x, id:x.id||x.s, key:qk(sid,"rd:"+u.file+"/"+(x.id||x.s)), sid, u}));
+}
+const rdVal = it => { const r=S.rd[it.key]; return r?r.v:0; };
+function rdSource(it){   // the book line for one reading item
+  const R=DB.subj[it.sid].reading, out=[];
+  if (it.pp) out.push(`${esc(R.book.split(" (")[0])} ${it.est?"about ":""}pp. ${esc(it.pp.replace("-","–"))}`);
+  if (it.sec) out.push(`${esc(R.book.split(" (")[0])} · section ${esc(it.sec)}`);
+  return out.join(" · ");
+}
+function rdKognity(it){
+  const R=DB.subj[it.sid].reading;
+  return (it.kg||[]).map(k=>`<a class="kg" href="${esc(R.kbase+k[2]+"/")}" target="_blank" rel="noopener"><span>${esc(k[0])}</span> ${esc(k[1])} ↗</a>`).join("");
+}
+function readingPage(u){
+  const sid=S.subj, base=`#/${sid}/u/${u.file}`, list=readList(u), R=SUB.reading;
+  const draw=()=>{
+    const done=list.filter(x=>rdVal(x)>=2).length;
+    app.innerHTML=`<button class="back" id="bk">← ${esc(u.name)}</button>
+     <div class="thead"><div class="code">Textbook · ${done}/${list.length} read</div><h1>${esc(u.name)}</h1>
+      <p class="mute small">${done}/${list.length} read${R&&R.book&&R.book!=="Kognity"?" · "+esc(R.book):""}${list.some(x=>x.kg)?" · Kognity links open in a new tab":""}</p>
+      <div class="meter" style="margin-top:10px"><i style="width:${list.length?Math.round(done/list.length*100):0}%"></i></div></div>
+     <div class="rdl">${list.map((x,i)=>{ const v=rdVal(x);
+       return `<section class="card rd v${v}">
+        <div class="row between"><b>${x.s?`<span class="mute">${esc(x.s)}</span> `:""}${esc(x.t)}</b>${x.s?`<a class="small" href="${base}/notes/${encodeURIComponent(x.s)}">notes</a>`:""}</div>
+        ${rdSource(x)?`<p class="small" style="margin:6px 0 0">${rdSource(x)}</p>`:""}
+        ${x.kg?`<div class="kgs">${rdKognity(x)}</div>`:""}
+        <div class="seg">${RD_LABELS.map((l,n)=>`<button data-i="${i}" data-v="${n}" class="${v===n?"on":""}">${l}</button>`).join("")}</div>
+       </section>`; }).join("")}</div>`;
+    $("#bk").onclick=()=>go(base);
+    app.querySelectorAll(".seg [data-v]").forEach(b=>b.onclick=()=>{ const it=list[+b.dataset.i], v=+b.dataset.v;
+      if (v && rdVal(it)<v) bump("rd");   // counts toward today's reading task
+      S.rd[it.key]={v,t:Date.now()};
+      save(); const y=scrollY; draw(); scrollTo(0,y); });
+  };
+  draw(); scrollTo(0,0);
+}
+
+/* ---------- flashcards ---------- */
+function deck(u, sid=S.subj){
+  const cards=[...allTerms(u).map(x=>({id:"t:"+x.t,f:x.t,b:x.d,s:x.s})), ...(u.cards||[]).map((c,i)=>({id:"c"+i,f:c[0],b:c[1],s:c[2]||""}))];
+  return cards.map(c=>({...c,key:qk(sid,u.file+"/"+c.id)}));
+}
+function flashcards(u){
+  const base=`#/${S.subj}/u/${u.file}`, all=deck(u);
+  let mode="all", list=shuffle(all), i=0, flip=false;
+  const known=c=>S.fc[c.key]>0;
+  const draw=()=>{
+    if (!list.length){ app.innerHTML=`<button class="back" id="bk">← ${esc(u.name)}</button><div class="card" style="text-align:center;margin-top:12px"><h2>All cards known 🎉</h2><p class="mute">Every card in this deck is marked as known.</p><div class="row" style="justify-content:center;margin-top:12px"><button class="btn" id="rs">Start over with all cards</button></div></div>`;
+      $("#bk").onclick=()=>go(base); $("#rs").onclick=()=>{ mode="all"; list=shuffle(all); i=0; draw(); }; return; }
+    const c=list[i], nk=all.filter(known).length;
+    app.innerHTML=`<button class="back" id="bk">← ${esc(u.name)}</button>
+     <div class="row between" style="margin-top:8px"><h2>Flashcards</h2><span class="mute small">${nk}/${all.length} known</span></div>
+     <div class="row" style="margin-top:10px"><button class="btn sm ${mode==="all"?"":"ghost"}" data-m="all">All cards</button><button class="btn sm ${mode==="left"?"":"ghost"}" data-m="left">Not known yet</button></div>
+     <div class="fc-wrap"><button class="fc ${flip?"flip":""}" id="fc"><div class="fc-in"><div class="fc-f"><span class="tag">${esc(c.s||u.code)}</span><p>${fmt(c.f)}</p><span class="hint">Tap to flip</span></div><div class="fc-b"><p>${fmt(c.b)}</p></div></div></button></div>
+     <p class="hint" style="text-align:center">${i+1} of ${list.length}${known(c)?" · marked known":""}</p>
+     <div class="fc-nav"><button class="btn ghost" id="pv">←</button><button class="btn ghost" id="ag">Still learning</button><button class="btn" id="ok">Got it ✓</button><button class="btn ghost" id="nx">→</button></div>`;
+    $("#bk").onclick=()=>go(base);
+    $("#fc").onclick=()=>{ flip=!flip; $("#fc").classList.toggle("flip",flip); };
+    const step=d=>{ i=(i+d+list.length)%list.length; flip=false; draw(); };
+    $("#pv").onclick=()=>step(-1); $("#nx").onclick=()=>step(1);
+    $("#ok").onclick=()=>{ S.fc[c.key]=Date.now(); bump("fc"); save(); if(mode==="left"){ list.splice(i,1); if(i>=list.length) i=0; flip=false; draw(); } else step(1); };
+    $("#ag").onclick=()=>{ S.fc[c.key]=-Date.now(); bump("fc"); save(); step(1); };
+    app.querySelectorAll("[data-m]").forEach(b=>b.onclick=()=>{ mode=b.dataset.m; list=shuffle(mode==="all"?all:all.filter(x=>!known(x))); i=0; flip=false; draw(); });
+    document.onkeydown=e=>{ if(!$("#fc")) return; if(e.key===" "){ e.preventDefault(); $("#fc").click(); } if(e.key==="ArrowRight") step(1); if(e.key==="ArrowLeft") step(-1); };
+  };
+  draw(); scrollTo(0,0);
+}
+
+/* ---------- written questions with markschemes ---------- */
+function suggestNext(list, not){
+  const sid=S.subj, fresh=list.filter(q=>q!==not&&!S.w[qk(sid,q.id)]);
+  if (fresh.length) return fresh[Math.floor(Math.random()*Math.min(fresh.length, 12))];
+  const done=list.filter(q=>q!==not).sort((a,b)=>(S.w[qk(sid,a.id)].best/a.m)-(S.w[qk(sid,b.id)].best/b.m));
+  return done[0]||null;
+}
+function writtenList(list, label, back, openId){
+  const sid=S.subj;
+  if (openId){ const q=list.find(x=>x.id===openId); if(q) return writtenQ(q, list, label, back); }
+  const n=suggestNext(list), did=list.filter(q=>S.w[qk(sid,q.id)]).length;
+  const row=q=>{ const r=S.w[qk(sid,q.id)]; return `<div class="qrow"><div class="g"><b>${esc(q.s||"")} · [${q.m}]</b>${r?` <span class="score">best ${r.best}/${q.m}</span>`:""}<div>${esc(q.q)}</div></div><button class="btn sm" data-q="${esc(q.id)}">${r?"again":"start"}</button></div>`; };
+  app.innerHTML=`<button class="back" id="bk">← back</button><div class="thead"><div class="code">${did}/${list.length} done</div><h1>${esc(label)}</h1></div>
+    ${n?`<h2 style="margin:14px 0 8px">next</h2><div class="qlist">${row(n)}</div><button class="btn ghost sm" id="oth" style="margin-top:8px">another</button>`:""}
+    <details class="more" style="margin-top:18px"><summary>all ${list.length}</summary><div class="qlist" id="allq"></div></details>`;
+  $("#bk").onclick=()=>go(back);
+  const bind=()=>app.querySelectorAll("[data-q]").forEach(b=>b.onclick=()=>go(location.hash.split("/").slice(0, location.hash.includes("/exam/")?4:5).join("/")+"/"+encodeURIComponent(b.dataset.q)));
+  app.querySelector("details.more").ontoggle=e=>{ const el=$("#allq"); if (e.target.open && !el.innerHTML){ el.innerHTML=list.map(row).join(""); bind(); } };
+  const o=$("#oth"); if (o) o.onclick=()=>writtenList(list,label,back);
+  bind(); scrollTo(0,0);
+}
+function writtenQ(q, list, label, back){
+  const sid=S.subj, key=qk(sid,q.id), prev=S.w[key];
+  const listHash=location.hash.split("/").slice(0,-1).join("/");
+  app.innerHTML=`<button class="back" id="bk">← ${esc(label)} written questions</button>
+   <div class="card" style="margin-top:8px"><div class="row"><span class="tag acc">${esc(q.s||"")}</span><span class="tag">${q.m} marks</span>${q.ct?`<span class="tag">${esc(q.ct)}</span>`:""}</div>
+   ${q.ctx?`<div class="ctx">${q.ctxTitle?`<b>${esc(q.ctxTitle)}</b>`:""}${q.ctxHtml?q.ctx:fmt(q.ctx)}</div>`:(q.ctxTitle?`<div class="ctx"><b>${esc(q.ctxTitle)}</b></div>`:"")}
+   <div class="qtext">${fmt(q.q)} <span class="mark">[${q.m}]</span></div>
+   <textarea class="ans" id="ta" placeholder="Write your answer. Aim for ${q.m} clear, separate points…">${esc(prev&&prev.ans||"")}</textarea>
+   <div class="hint" id="wc"></div><div id="fb"></div>
+   <div class="actions"><span class="hint">${prev?`Best so far: ${prev.best}/${q.m}`:""}</span><button class="btn" id="sub">Show markscheme</button></div></div>`;
+  const ta=$("#ta"), wc=()=>{ const n=ta.value.trim().split(/\s+/).filter(Boolean).length; $("#wc").textContent=plural(n,"word"); };
+  ta.oninput=()=>{ wc(); S.w[key]={...(S.w[key]||{best:0}),ans:ta.value,t:Date.now()}; save(); }; wc();
+  $("#bk").onclick=()=>go(listHash);
+  $("#sub").onclick=()=>{ if(q.lk) return msLockBox(); if(q.bands) return bandMark(); msMark(); };
+  function bandMark(){
+    let pick=null;
+    $("#fb").innerHTML=`<div class="fb"><h4>Markbands: pick the band your answer reaches</h4>
+      ${!ta.value.trim()?`<p style="color:var(--bad)">You left this blank. Try writing something first: it sticks better.</p>`:""}
+      <div class="ms">${q.bands.map((b,i)=>`<button class="msi" data-i="${i}"><span class="box">${esc(b.r)}</span><span>${b.d.map(fmt).join("<br>")}</span></button>`).join("")}</div>
+      ${(q.models||[]).length?`<details style="margin-top:10px"><summary class="lab" style="cursor:pointer">Sample answers at each mark (${q.models.length})</summary>${q.models.map(m=>`<div class="ctx" style="white-space:pre-line;margin-top:8px">${fmt(m)}</div>`).join("")}</details>`:""}</div>`;
+    const btn=$("#sub"); btn.textContent="Pick a band"; btn.disabled=true;
+    app.querySelectorAll(".msi").forEach(b=>b.onclick=()=>{ app.querySelectorAll(".msi").forEach(x=>x.classList.remove("on")); b.classList.add("on"); pick=q.bands[+b.dataset.i]; btn.disabled=false; btn.textContent=`Save ${pick.top}/${q.m} →`; });
+    btn.onclick=()=>{ if(pick) finish(pick.top); };
+  }
+  function finish(got){
+    const r=S.w[key]||{best:0};
+    S.w[key]={...r,t:Date.now(),ans:ta.value,best:Math.max(r.best||0,got),last:got,n:(r.n||0)+1}; save(); bump("w");
+    app.querySelectorAll(".msi").forEach(b=>b.disabled=true);
+    const nx=suggestNext(list, q);
+    $(".actions").innerHTML=`<span class="hint">Saved: ${got}/${q.m}</span><span class="row"><button class="btn ghost" id="bl">all questions</button>${nx?`<button class="btn" id="nq">next →</button>`:""}</span>`;
+    $("#bl").onclick=()=>go(listHash);
+    if (nx) $("#nq").onclick=()=>go(listHash+"/"+encodeURIComponent(nx.id));
+  }
+  function msMark(){
+    const ticks=new Set();
+    $("#fb").innerHTML=`<div class="fb"><h4>Markscheme: tick the points you clearly made</h4>
+      ${!ta.value.trim()?`<p style="color:var(--bad)">You left this blank. Try writing something first: it sticks better.</p>`:""}
+      <div class="ms">${q.ms.map((x,i)=>`<button class="msi" data-i="${i}"><span class="box"></span><span>${fmt(x)}${prev&&prev.miss&&prev.miss.includes(i)?` <span class="tag">missed last time</span>`:""}</span></button>`).join("")}</div>
+      ${q.tip?`<p style="margin-top:10px"><span class="lab">Tip</span><br>${fmt(q.tip)}</p>`:""}
+      ${q.model?`<details style="margin-top:10px"><summary class="lab" style="cursor:pointer">Model answer</summary><p style="white-space:pre-line">${fmt(q.model)}</p></details>`:""}
+      <p class="hint">${q.ms.length} points listed for ${q.m} marks${q.ms.length>q.m?": you only need "+q.m:""}.</p></div>`;
+    const btn=$("#sub"); const upd=()=>btn.textContent=`Save ${Math.min(ticks.size,q.m)}/${q.m} →`; upd();
+    app.querySelectorAll(".msi").forEach(b=>b.onclick=()=>{ const i=+b.dataset.i; ticks.has(i)?ticks.delete(i):ticks.add(i); b.classList.toggle("on"); b.querySelector(".box").textContent=ticks.has(i)?"✓":""; upd(); });
+    btn.onclick=()=>{
+      const got=Math.min(ticks.size,q.m), r=S.w[key]||{best:0};
+      const miss=got<q.m ? q.ms.map((_,i)=>i).filter(i=>!ticks.has(i)) : [];   // markscheme points not made, for "you should know"
+      S.w[key]={...r,t:Date.now(),ans:ta.value,best:Math.max(r.best||0,got),last:got,n:(r.n||0)+1,miss}; save(); bump("w");
+      app.querySelectorAll(".msi").forEach(b=>b.disabled=true);
+      const nx=suggestNext(list, q);
+      $(".actions").innerHTML=`<span class="hint">Saved: ${got}/${q.m}</span><span class="row"><button class="btn ghost" id="bl">all questions</button>${nx?`<button class="btn" id="nq">next →</button>`:""}</span>`;
+      $("#bl").onclick=()=>go(listHash);
+      if (nx) $("#nq").onclick=()=>go(listHash+"/"+encodeURIComponent(nx.id));
+    };
+  };
+  scrollTo(0,0);
+}
+
+/* ---------- calculations list ---------- */
+function calcList(list, label, back){
+  const sid=S.subj, st=stats(sid,list);
+  app.innerHTML=`<button class="back" id="bk">← Back</button><div class="thead"><div class="code">Calculations</div><h1>${esc(label)}</h1>
+    <p class="mute">Type the final number; every question has a worked answer. ${st.tried?`${st.mastered}/${st.total} secure.`:""}</p></div>
+    <div class="row"><button class="btn" id="all">Do all ${list.length} (shuffled)</button>${st.tried>st.mastered?`<button class="btn ghost" id="wrong">Redo ones I got wrong</button>`:""}</div>
+    <div class="qlist" style="margin-top:14px">${list.map((q,i)=>{ const r=S.q[qk(sid,q.id)];
+      return `<div class="qrow"><div class="g"><b>${esc(q.s||"")}${q.topic?" · "+esc(q.topic):""}</b> ${r?(r.last?'<span class="score">✓</span>':'<span class="score" style="color:var(--bad)">✗</span>'):""}<div>${esc(q.q)}</div></div><button class="btn sm" data-i="${i}">Try</button></div>`;}).join("")}</div>`;
+  $("#bk").onclick=()=>go(back);
+  const here=location.hash; const again=()=>route();
+  $("#all").onclick=()=>{ quitTo=here; runQuiz(shuffle(list), label+" · Calculations", again); };
+  const w=$("#wrong"); if (w) w.onclick=()=>{ quitTo=here; runQuiz(shuffle(list.filter(q=>{const r=S.q[qk(sid,q.id)]; return r&&!r.last;})), label+" · Redo", again); };
+  app.querySelectorAll("[data-i]").forEach(b=>b.onclick=()=>{ quitTo=here; runQuiz([list[+b.dataset.i]], label+" · Calculation", again); });
+  scrollTo(0,0);
+}
+
+/* ---------- printable paper ---------- */
+function printPage(){
+  const sid=S.subj, M=SUB.meta, us=SUB.units.filter(u=>(u.written||[]).length);
+  app.innerHTML=`<div class="noprint"><button class="back" id="bk">← Exam content</button>
+   <div class="thead"><h1>Print a paper</h1></div>
+   <div class="card stack">
+    <div class="pchk">${us.map(u=>`<label><input type="checkbox" value="${u.file}" checked> ${esc(u.name)}</label>`).join("")}</div>
+    <div class="row"><select class="in" id="pn">${[3,5,8,12].map(n=>`<option ${n===5?"selected":""}>${n}</option>`).join("")}</select><span class="small mute">questions</span>
+     <label class="small"><input type="checkbox" id="pms" checked> markscheme at the end</label></div>
+    <div class="row"><button class="btn" id="mk">make paper</button><button class="btn ghost" id="pr" disabled>print</button></div>
+   </div>
+   <p class="small mute" style="margin-top:12px">Official past papers: <a href="https://www.follettibstore.com/" target="_blank" rel="noopener">IB store ↗</a>, or ask your teacher for the school's copies.</p></div>
+  <div id="sheet" class="sheet"></div>`;
+  $("#bk").onclick=()=>go("#/"+sid+"/exam");
+  $("#mk").onclick=()=>{
+    const pick=[...app.querySelectorAll(".pchk input:checked")].map(x=>x.value), n=+$("#pn").value;
+    const pool=SUB.units.filter(u=>pick.includes(u.file)).flatMap(u=>u.written||[]);
+    if (!pool.length) return toast("pick at least one unit");
+    const qs=smartPickW(sid,pool,n), tot=qs.reduce((a,q)=>a+(+q.m||0),0);
+    $("#sheet").innerHTML=`<div class="ph"><b>${esc(M.name)}${M.level?" "+esc(M.level):""}</b><span>${tot} marks · about ${Math.round(tot*1.5)} min</span></div>
+     ${qs.map((q,i)=>`<div class="pq"><p><b>${i+1}.</b> ${q.ctx?`<span class="pctx">${q.ctxTitle?`<b>${esc(q.ctxTitle)}</b><br>`:""}${q.ctxHtml?q.ctx:fmt(q.ctx)}</span>`:""}${fmt(q.q)} <b>[${q.m}]</b></p>${'<div class="pl"></div>'.repeat(Math.min(24,Math.max(6,q.m*2)))}</div>`).join("")}
+     ${$("#pms").checked?`<div class="pbreak"></div><div class="ph"><b>Markscheme</b></div>${qs.map((q,i)=>`<div class="pq"><p><b>${i+1}.</b> ${esc(q.q)}</p>${q.bands?`<ul>${q.bands.map(b=>`<li><b>${esc(b.r)}:</b> ${b.d.map(esc).join(" ")}</li>`).join("")}</ul>`:`<ul>${(q.ms||[]).map(x=>`<li>${fmt(x)}</li>`).join("")}</ul>`}</div>`).join("")}`:""}`;
+    $("#pr").disabled=false; $("#sheet").scrollIntoView({behavior:"smooth"});
+  };
+  $("#pr").onclick=()=>{ try{ window.print(); }catch(e){ toast("printing is blocked here: use the website"); } };
+  scrollTo(0,0);
+}
+function smartPickW(sid, pool, n){
+  const pr=q=>{ const r=S.w[qk(sid,q.id)]; return !r?0:1+(r.best||0)/q.m; };
+  return shuffle(pool).sort((a,b)=>pr(a)-pr(b)).slice(0,n);
+}
+/* ---------- gaps ---------- */
+function gapsPage(){
+  const sid=S.subj;
+  app.innerHTML=`<button class="back" id="bk">← Exam content</button><div class="thead"><div class="code">Gaps in my notes</div><h1>${esc(SUB.meta.name)}</h1>
+   <p class="mute">These parts of the course aren't in your OneNote notes, so the app doesn't cover them yet. Fill them from your textbook.</p></div>
+   ${(SUB.meta.flags||[]).length?`<div class="flags" style="margin-bottom:12px"><b>Whole subject</b><ul>${SUB.meta.flags.map(f=>`<li>${fmt(f)}</li>`).join("")}</ul></div>`:""}
+   ${SUB.units.filter(u=>(u.flags||[]).length).map(u=>`<div class="flags" style="margin-bottom:12px"><b>${esc(u.code)} ${esc(u.name)}</b><ul>${u.flags.map(f=>`<li>${fmt(f)}</li>`).join("")}</ul></div>`).join("")}`;
+  $("#bk").onclick=()=>go("#/"+sid+"/exam"); scrollTo(0,0);
+}
+
+/* ---------- Paper 1 pre-release (your own questions) ---------- */
+function p1Page(){
+  const sid=S.subj, E=(SUB.meta.exam||{}).p1||{};
+  const P=S.p1[sid]=S.p1[sid]||{caseName:"",caseNotes:"",qs:[]};
+  const total=P.qs.reduce((a,q)=>a+(+q.m||0),0), scored=P.qs.filter(q=>q.score!=null&&q.score!=="");
+  app.innerHTML=`<button class="back" id="bk">← Exam content</button>
+   <div class="thead"><div class="code">${esc(E.title||"Paper 1 pre-release")}</div><h1>${esc(P.caseName||"Your case study")}</h1>
+    ${E.intro?`<p class="mute">${fmt(E.intro)}</p>`:""}</div>
+   <div class="card stack">
+    <label class="field">Case study name<input id="cn" value="${esc(P.caseName)}" placeholder="e.g. the company in the pre-release"></label>
+    <label class="field">My notes on the pre-release (key facts, numbers, issues, likely questions)<textarea id="cnotes" style="min-height:140px">${esc(P.caseNotes)}</textarea></label>
+   </div>
+   <div class="sec"><h2>My practice questions</h2><span class="mute">${plural(P.qs.length,"question")} · ${total} marks${scored.length?` · scored ${scored.reduce((a,q)=>a+(+q.score||0),0)}/${scored.reduce((a,q)=>a+(+q.m||0),0)}`:""}</span></div>
+   <div class="stack" id="ql">${P.qs.map((q,i)=>`<details class="p1q" ${q._open?"open":""} data-i="${i}"><summary><span>${esc(q.q||"(no question text)")}</span><span class="meta">[${esc(q.m||"?")}]${q.score!==""&&q.score!=null?` · ${esc(q.score)}/${esc(q.m)}`:""}</span></summary>
+      <div class="stack" style="margin-top:10px">
+       <div class="grid2"><label class="field">Question<textarea data-f="q">${esc(q.q)}</textarea></label><label class="field">Marks<input data-f="m" inputmode="numeric" value="${esc(q.m)}"></label></div>
+       <label class="field">My answer<textarea data-f="ans" style="min-height:200px">${esc(q.ans)}</textarea></label>
+       <label class="field">What a good answer needs / teacher feedback<textarea data-f="notes">${esc(q.notes)}</textarea></label>
+       <div class="row between"><label class="field" style="flex-direction:row;align-items:center;gap:8px">My mark<input data-f="score" inputmode="numeric" style="width:80px" value="${esc(q.score??"")}"> / ${esc(q.m||"?")}</label>
+       <button class="btn ghost sm" data-del="${i}">Delete</button></div>
+      </div></details>`).join("")}</div>
+   <div class="card stack" style="margin-top:14px"><h3>Add a question</h3>
+    <div class="grid2"><label class="field">Question<textarea id="nq" placeholder="Paste or type a likely Paper 1 question"></textarea></label><label class="field">Marks<input id="nm" inputmode="numeric" placeholder="10"></label></div>
+    <div><button class="btn" id="add">Add question</button></div></div>
+   ${(E.tips||[]).length?`<div class="sec"><h2>Paper 1 tips from your notes</h2></div><div class="card"><ul class="npts" style="margin:0">${E.tips.map(t=>`<li>${fmt(t)}</li>`).join("")}</ul></div>`:""}`;
+  $("#bk").onclick=()=>go("#/"+sid+"/exam");
+  const persist=()=>{ P.t=Date.now(); save(); };
+  $("#cn").oninput=e=>{ P.caseName=e.target.value; persist(); };
+  $("#cnotes").oninput=e=>{ P.caseNotes=e.target.value; persist(); };
+  app.querySelectorAll(".p1q").forEach(d=>{
+    const q=P.qs[+d.dataset.i];
+    d.ontoggle=()=>{ q._open=d.open; persist(); };
+    d.querySelectorAll("[data-f]").forEach(el=>el.oninput=()=>{ q[el.dataset.f]=el.value; persist(); });
+    d.querySelector("[data-del]").onclick=()=>confirmBox("Delete this question and your answer?",()=>{ P.qs.splice(+d.dataset.i,1); persist(); p1Page(); },"Delete");
+  });
+  $("#add").onclick=()=>{ const t=$("#nq").value.trim(); if(!t) return $("#nq").focus();
+    P.qs.push({q:t,m:$("#nm").value.trim(),ans:"",notes:"",score:"",_open:true}); persist(); p1Page();
+    setTimeout(()=>{ const ds=app.querySelectorAll(".p1q"); ds[ds.length-1].scrollIntoView({behavior:"smooth"}); },30); };
+  scrollTo(0,0);
+}
+
+/* ---------- start ---------- */
+cloudInit(); ghSync();
+route().catch(e=>{ app.innerHTML=`<div class="card"><h2>Something went wrong loading the data</h2><p class="mute">${esc(e.message)}</p><p class="mute small">If you opened index.html straight from a folder, run build.ps1 first so data/bundle.js exists.</p></div>`; });
