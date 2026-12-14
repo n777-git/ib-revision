@@ -72,9 +72,9 @@ function mergeIn(sid, R){
     if (R.akw && (!S.akw || (R.akw.t||0)>(S.akw.t||0))){ S.akw=R.akw; ch=true; }
     if (R.mskey && !S.mskey){ S.mskey=R.mskey; ch=true; msUnlock(R.mskey).then(ok=>{ if (ok) route(); }); }
     for (const [k,r] of Object.entries(R.day||{})){ const l=S.day[k]||{h:[]}; const m={...l};
-    for (const f of ["q","fc","w","min","rd","t"]) if ((r[f]||0)>(l[f]||0)){ m[f]=r[f]; ch=true; }
+    for (const f of ["q","fc","w","wm","min","rd","t"]) if ((r[f]||0)>(l[f]||0)){ m[f]=r[f]; ch=true; }
     if (r.ak && (!l.ak || (r.ak.t||0)>(l.ak.t||0))){ m.ak=r.ak; ch=true; }
-    if (r.plan && (!l.plan || (r.plan.at||Infinity)<(l.plan.at||Infinity))){ m.plan=r.plan; ch=true; }   // both devices keep the first plan made that day
+    if (r.plan && (!l.plan || (r.plan.at||Infinity)<(l.plan.at||Infinity) || (r.plan.at===l.plan.at && r.plan.ws && !l.plan.ws))){ m.plan=r.plan; ch=true; }   // both devices keep the first plan made that day
     const h=[...new Set([...(l.h||[]),...(r.h||[])])]; if (h.length!==(l.h||[]).length) ch=true; m.h=h; S.day[k]=m; } return ch; }
   S.rs = S.rs || {}; const rs = Math.max(S.rs[sid]||0, R.rs||0); S.rs[sid] = rs; let changed = false;
   S.rd = S.rd || {};
@@ -324,14 +324,16 @@ const bindGo = el => el.querySelectorAll("[data-go]").forEach(b=>b.onclick=()=>g
 const CORE=[
   {k:"anki",  t:"anki", min:15, done:d=>(d.h||[]).includes("anki")||!!(d.ak&&d.ak.decks&&d.ak.decks.length&&d.ak.due===0)},
   {k:"read",  t:"read", min:20, done:d=>(d.h||[]).includes("read")||(d.rd||0)>0},
-  {k:"check", t:"exam question", min:10, done:d=>(d.w||0)>0},
+  {k:"check", t:"exam questions", min:20, done:d=>d.wm!=null ? d.wm>=WT : (d.w||0)>0},   // old days without d.wm: one question was enough
 ];
+const WT=15;   // exam-question marks a day (d.wm counts the marks of every question saved today)
 const findUnit=(sid,file)=>DB.subj[sid]&&DB.subj[sid].units.find(u=>u.file===file);
 const planRead=p=>{ if(!p||!p.read) return null; const u=findUnit(p.read.sid,p.read.file); return u&&readList(u,p.read.sid).find(i=>i.id===p.read.id)||null; };
 const planQ=w=>{ if(!w) return null; const u=findUnit(w.sid,w.file); const q=u&&(u.written||[]).find(q=>q.id===w.id); return q?{...w,u,q}:null; };
 function pickQ(scores, rd, not){
-  const pr=(sid,q)=>{ const r=S.w[qk(sid,q.id)]; return !r?0:1+(r.best||0)/q.m; };
-  const best=(sid,qs)=>qs.filter(q=>(q.ms||q.bands||q.lk)&&q.id!==not).sort((a,b)=>pr(sid,a)-pr(sid,b))[0];
+  const pr=(sid,q)=>{ const r=S.w[qk(sid,q.id)]; return !r||!r.n?0:1+(r.best||0)/q.m; };   // never tried first, then lowest best score
+  const skip=q=>not instanceof Set ? not.has(q.id) : q.id===not;
+  const best=(sid,qs)=>qs.filter(q=>(q.ms||q.bands||q.lk)&&!skip(q)).sort((a,b)=>pr(sid,a)-pr(sid,b))[0];
   for (const x of scores){ const q=best(x.sid,(x.u.written||[]).filter(q=>q.s===x.sub)); if (q) return {sid:x.sid,file:x.u.file,id:q.id}; }
   if (rd){ const u=findUnit(rd.sid,rd.file); if (u){ const it=planRead({read:rd});
     const q=best(rd.sid,(u.written||[]).filter(q=>it&&it.s&&q.s===it.s))||best(rd.sid,u.written||[]); if (q) return {sid:rd.sid,file:u.file,id:q.id}; } }
@@ -345,8 +347,31 @@ function makePlan(scores){
     const sids=DB.subjects.map(s=>s.id).filter(id=>DB.subj[id]&&DB.subj[id].reading), n=Math.floor(Date.now()/864e5);
     for (let i=0;i<sids.length&&!p.read;i++){ const sid=sids[(n+i)%sids.length];
       for (const u of DB.subj[sid].units){ const it=readList(u,sid).find(x=>rdVal(x)<1); if (it){ p.read={sid,file:u.file,id:it.id}; break; } } } }
-  p.w=pickQ(scores, p.read);
+  p.ws=pickQs(scores, p.read); p.w=p.ws[0]||null;
   return p;
+}
+/* about WT marks of exam questions: one per weak subtopic first, then the reading unit, then any subject in turn */
+function pickQs(scores, rd){
+  const out=[], used=new Set(); let tot=0;
+  const add=x=>{ const Q=x&&planQ(x); if (!Q||used.has(x.id)) return false;
+    if (tot>0 && tot+Q.q.m>WT+3) { used.add(x.id); return false; }   // would overshoot a lot: skip it
+    used.add(x.id); out.push(x); tot+=Q.q.m; return true; };
+  // questions left over from the last 3 days' plans come first (marked c:1 so Today can say so)
+  for (let k=1;k<=3&&tot<WT-1;k++){ const dd=new Date(); dd.setDate(dd.getDate()-k); dd.setHours(0,0,0,0);
+    const pd=S.day&&S.day[dayKey(dd)];
+    for (const x of (pd&&pd.plan&&pd.plan.ws)||[]){ const r=S.w[qk(x.sid,x.id)];
+      if (!(r&&r.dt&&r.dt>=dd.getTime())) add({sid:x.sid,file:x.file,id:x.id,c:1}); } }
+  for (let i=0;i<scores.length&&tot<WT-1;i++) add(pickQ(scores.slice(i,i+1), null, used));
+  for (let n=0;n<3&&tot<WT-1;n++) if (!add(pickQ([], rd, used))) break;
+  const sids=DB.subjects.map(s=>s.id).filter(id=>DB.subj[id]), day=Math.floor(Date.now()/864e5);
+  for (let guard=0, i=0; tot<WT-1 && guard<60; guard++, i++){
+    const sid=sids[(day+i)%sids.length], sub=DB.subj[sid]; if (!sub) continue;
+    const all=sub.units.flatMap(u=>(u.written||[]).map(q=>({u,q})));
+    const pr=q=>{ const r=S.w[qk(sid,q.id)]; return (!r||!r.n?0:1+(r.best||0)/q.m) + ((q.id.length*7+day)%5)/50; };   // small daily shuffle
+    const c=all.filter(({q})=>(q.ms||q.bands||q.lk)&&!used.has(q.id)).sort((a,b)=>pr(a.q)-pr(b.q))[0];
+    if (c) add({sid, file:c.u.file, id:c.q.id});
+  }
+  return out;
 }
 function knowList(x){   // "you should know": cards you pressed Again/Hard on + markscheme points you missed
   if (!x) return [];
@@ -357,7 +382,8 @@ async function todayPage(){
   const scores=await topicScores();
   const d=dayRec();
   if (!d.plan || (d.plan.read&&!planRead(d.plan)) || (d.plan.w&&!planQ(d.plan.w))){ d.plan=makePlan(scores); d.t=Date.now(); DIRTY.add("_me"); save(); }
-  const P=d.plan, it=planRead(P), W=planQ(P.w), T=S.timer;
+  if (!d.plan.ws || d.plan.ws.some(x=>!planQ(x))){ d.plan.ws=pickQs(scores, d.plan.read); d.plan.w=d.plan.ws[0]||null; d.t=Date.now(); DIRTY.add("_me"); save(); }
+  const P=d.plan, it=planRead(P), W=planQ(P.w), WS=P.ws.map(planQ).filter(Boolean), T=S.timer;
   const ok=Object.fromEntries(CORE.map(c=>[c.k,c.done(d)])), done=CORE.filter(c=>ok[c.k]).length;
   const weakOf=(sid,file,sub)=>scores.find(x=>x.sid===sid&&x.u.file===file&&x.sub===sub);
   const days=[...Array(30)].map((_,i)=>{ const x=new Date(); x.setDate(x.getDate()-29+i); const sc=dayScore(S.day&&S.day[dayKey(x)]);
@@ -367,7 +393,7 @@ async function todayPage(){
 
   // anki
   const A=d.ak, akT=`<div class="task ${ok.anki?"ok":""}"><label class="th2">${box("anki")}<b>anki reviews</b><em>~15 min</em></label>
-    <p class="small mute">${A?`${A.r} done today · ${A.due?A.due+" still due":"nothing due"}`:"do today's reviews in anki"}</p></div>`;
+    <p class="small mute">${A?`${A.r} done today · ${A.due?A.due+" still due":"nothing due"}`:"do today's reviews in anki"}</p><div id="anki"></div></div>`;
   // read
   const wk=it&&weakOf(it.sid,it.u.file,it.s), know=knowList(wk), rv=it?rdVal(it):0;
   const rdT=`<div class="task ${ok.read?"ok":""}"><label class="th2">${box("read")}<b>read</b><em>~20 min</em></label>
@@ -378,37 +404,44 @@ async function todayPage(){
       <div class="seg">${[1,2].map(n=>`<button data-rv="${n}" class="${rv===n?"on":""}">${RD_LABELS[n]}</button>`).join("")}</div>`
      :`<p class="small mute">everything's read: re-read a weak topic or open any Textbook page</p>`}</div>`;
   // check
-  const wr=W&&S.w[qk(W.sid,W.id)];
-  const ckT=`<div class="task ${ok.check?"ok":""}"><label class="th2">${box("check")}<b>exam question</b><em>~10 min</em></label>
-    ${W?`<p class="tt">${dot(W.sid)}<span>${esc(W.q.s||"")} · ${W.q.m} marks${wr&&wr.n?` · best ${wr.best}/${W.q.m}`:""}</span></p>
-      <p class="small" style="margin:4px 0 8px">${esc(String(W.q.q).replace(/<[^>]+>/g,"").slice(0,170))}${String(W.q.q).length>170?"…":""}</p>
-      <button class="btn sm" data-go="#/${W.sid}/u/${W.file}/written/${encodeURIComponent(W.id)}">${ok.check?"another go":"start"} →</button>`
-     :`<p class="small mute">no exam question found</p>`}</div>`;
+  const today=dayKey(), wm=d.wm||0;
+  const didToday=Q=>{ const r=S.w[qk(Q.sid,Q.id)]; return !!(r&&r.dt&&dayKey(new Date(r.dt))===today); };
+  const nextQ=WS.find(Q=>!didToday(Q));
+  const ckT=`<div class="task ${ok.check?"ok":""}"><label class="th2">${box("check")}<b>exam questions</b><em>${Math.min(wm,WT)}/${WT} marks</em></label>
+    ${WS.length?`<div class="eqs">${WS.map(Q=>{ const r=S.w[qk(Q.sid,Q.id)], dn=didToday(Q);
+        return `<button class="eq ${dn?"dn":""}" data-go="#/${Q.sid}/u/${Q.file}/written/${encodeURIComponent(Q.id)}">${dot(Q.sid)}<span>${esc(String(Q.q.q).replace(/<[^>]+>/g,"").slice(0,90))}${String(Q.q.q).length>90?"…":""}</span><em>${dn&&r?`${r.last}/${Q.q.m}`:`${Q.c?"left over · ":""}[${Q.q.m}]`}</em></button>`; }).join("")}</div>
+      ${nextQ?`<button class="btn sm" style="margin-top:8px" data-go="#/${nextQ.sid}/u/${nextQ.file}/written/${encodeURIComponent(nextQ.id)}">${wm?"next":"start"} →</button>`:""}`
+     :`<p class="small mute">no exam questions found</p>`}</div>`;
 
+  // progress on today's three tasks (replaces the old focus timer)
+  const akF=ok.anki?1:(A&&A.decks&&A.decks.length&&(A.r+A.due)>0?A.r/(A.r+A.due):0);
+  const prog={rows:[
+    {t:"anki", f:akF, v:A&&A.decks&&A.decks.length&&A.due?`${A.r} done · ${A.due} due`:(ok.anki?"done":"not yet")},
+    {t:"read", f:ok.read?1:(rv?.5:0), v:ok.read?"done":"not yet"},
+    {t:"exam marks", f:Math.min(1,wm/WT), v:`${wm}/${WT}`}]};
+  prog.all=prog.rows.reduce((a,r)=>a+r.f,0)/prog.rows.length;
+  const wk7=[...Array(7)].reduce((a,_,i)=>{ const x=new Date(); x.setDate(x.getDate()-i); const r=S.day&&S.day[dayKey(x)]; return a+(r&&r.wm||0); },0);
   // got more time?
   const more=scores.filter(x=>!(it&&x.sid===it.sid&&x.u.file===it.u.file&&x.sub===it.s)).slice(0,3);
-  const q2=pickQ(scores.slice(1), null, W&&W.id), Q2=planQ(q2), wu=scores[0];
+  const q2=pickQ(scores.slice(1), null, new Set(P.ws.map(x=>x.id))), Q2=planQ(q2), wu=scores[0];
   const extra=[
-    ...more.map(x=>weakRows([x])),
     Q2?`<button class="wrow" data-go="#/${Q2.sid}/u/${Q2.file}/written/${encodeURIComponent(Q2.id)}">${dot(Q2.sid).replace("sd","")}<span>another exam question: ${esc(Q2.q.s||Q2.u.name)}</span><em style="color:var(--ink2)">${Q2.q.m} marks</em></button>`:"",
     wu?`<button class="wrow" data-go="#/${wu.sid}/u/${wu.u.file}">${dot(wu.sid).replace("sd","")}<span>quick quiz: ${esc(wu.u.name)}</span><em style="color:var(--ink2)">unit page</em></button>`:"",
   ].join("");
 
   app.innerHTML=`${subjectSwitcher(true)}
   <header class="th"><h1>today</h1><span class="date">${new Date().toLocaleDateString("en-GB",{weekday:"short",day:"numeric",month:"short"}).toLowerCase()}</span></header>
+  <div class="panel hero">${dial(Math.round(prog.all*100),100,"% today")}
+   <div class="pbars">${prog.rows.map(r=>`<div class="pbar ${r.f>=1?"hit":""}"><span>${r.t}</span><i><b style="width:${Math.round(r.f*100)}%"></b></i><em>${r.v}</em></div>`).join("")}</div>
+   <div class="hstreak"><span class="dots">${days}</span><p><b class="${st?"on":""}">${st?st+"-day streak":"no streak"}</b> · ${wk7} marks this week</p></div>
+  </div>
   <div class="tgrid">
-   <section><h2>about 45 min <span>${done}/${CORE.length}</span></h2>
+   <section><h2>today's plan <span>about ${CORE.reduce((a,c)=>a+c.min,0)} min · ${done}/${CORE.length}</span></h2>
     <div class="tasks">${akT}${rdT}${ckT}</div>
-    <div class="streak"><span class="dots">${days}</span><b class="${st?"on":""}">${st?st+"-day streak":"no streak"}</b></div>
    </section>
    <section>
-    ${extra?`<h2>got more time?</h2><div class="panel" id="more">${extra}</div>`:""}
-    <h2 style="margin-top:18px">focus</h2>
-    <div class="panel focus">${dial(d.min||0,45,"min today")}
-     <div class="fctl">${T?`<span class="tleft" id="tleft"></span><button class="btn ghost sm" id="tstop">stop</button>`
-       :`<div class="row">${[25,50].map(m=>`<button class="btn sm" data-m="${m}">${m} min</button>`).join("")}</div>`}</div></div>
-    <h2 style="margin-top:18px">weakest right now</h2><div class="panel" id="weak">${scores.length?weakRows(scores.slice(0,5)):`<span class="mute small">nothing weak yet: do some anki, quizzes or exam questions</span>`}</div>
-    <h2 style="margin-top:18px">anki</h2><div class="panel" id="anki"></div>
+    <h2>weakest right now</h2><div class="panel" id="weak">${scores.length?weakRows(scores.slice(0,5)):`<span class="mute small">nothing weak yet: do some anki, quizzes or exam questions</span>`}</div>
+    ${extra?`<h2 style="margin-top:18px">got more time?</h2><div class="panel" id="more">${extra}</div>`:""}
    </section>
   </div>
   <p class="foot">${window.claude?"":`<button id="syncb"><span id="syncst">${ghLabel()}</span></button> · `}<button id="bkp">backup</button></p>`;
@@ -416,8 +449,6 @@ async function todayPage(){
   app.querySelectorAll("[data-h]").forEach(b=>b.onchange=()=>{ const r=dayRec(); r.h=r.h||[]; if(b.checked){ if(!r.h.includes(b.dataset.h)) r.h.push(b.dataset.h);} else r.h=r.h.filter(x=>x!==b.dataset.h); r.t=Date.now(); DIRTY.add("_me"); save(); todayPage(); });
   app.querySelectorAll("[data-rv]").forEach(b=>b.onclick=()=>{ const v=+b.dataset.rv; if (rdVal(it)<v) bump("rd"); S.rd[it.key]={v,t:Date.now()}; save(); const y=scrollY; todayPage().then(()=>scrollTo(0,y)); });
   bindGo(app);
-  app.querySelectorAll("[data-m]").forEach(b=>b.onclick=()=>{ const m=+b.dataset.m; S.timer={end:Date.now()+m*60000,len:m}; save(); todayPage(); });
-  const ts=$("#tstop"); if (ts) ts.onclick=()=>{ const T=S.timer; if(T){ const m=Math.floor((Date.now()-(T.end-T.len*60000))/60000); if(m>0) bump("min",m); } S.timer=null; save(); todayPage(); };
   $("#bkp").onclick=backupBox; { const sb=$("#syncb"); if (sb) sb.onclick=syncBox; }
   timerTick(); akPanel();
 }
@@ -456,15 +487,18 @@ async function akWeak(){
   return {t:Date.now(), again, hard:h.map(i=>byId[i]).filter(k=>k&&!A.has(k))};
 }
 const ago=t=>{ const m=Math.round((Date.now()-t)/60000); return m<1?"just now":m<60?m+" min ago":Math.round(m/60)+"h ago"; };
+let akOpen=false;
 function akPanel(){
   const el=$("#anki"); if (!el) return;
   const A=dayRec().ak;
   const rows=A&&A.decks.length ? A.decks.map(x=>`<div class="wrow" style="${x.off?"opacity:.45":""}"><i style="background:${x.off?"#666":x.due?"#2a78d6":"#4fd5c2"}"></i><span>${esc(x.n)}</span><em class="${x.due&&!x.off?"":"ok"}">${x.off?"paused":x.due?x.due+" due":"done"}${x.nw&&!x.off?" · "+x.nw+" new":""}</em></div>`).join("") : "";
-  const head=A?`<p class="small mute" style="margin:0 0 6px">${A.r} reviewed today · ${A.due?A.due+" still due":"all clear"} · ${ago(A.t)}</p>`:"";
+  const head=A?`<p class="small mute" style="margin:0 0 4px">checked ${ago(A.t)}</p>`:"";
   const btns=akPhone()?`<p class="small mute" style="margin:6px 0 0">updates when the site is open on your laptop with anki running</p>`
     : akLinked()?`<div class="row" style="margin-top:8px"><button class="btn ghost sm" id="akr">refresh</button><button class="btn ghost sm" id="aks">send site cards</button></div>`
     : `<div class="row" style="margin-top:8px"><button class="btn sm" id="akc">connect anki</button></div>`;
-  el.innerHTML=(head+rows)||(akLinked()?`<span class="mute small">…</span>`:""); el.insertAdjacentHTML("beforeend",btns);
+  // inside the anki task on Today: the deck list folds away; only "connect anki" stays out in the open
+  el.innerHTML=akLinked()||akPhone() ? `<details class="akd" ${akOpen?"open":""}><summary>decks</summary>${head}${rows||`<span class="mute small">…</span>`}${btns}</details>` : btns;
+  const dt=el.querySelector("details"); if (dt) dt.ontoggle=()=>akOpen=dt.open;
   const c=$("#akc"); if (c) c.onclick=akConnect;
   const r=$("#akr"); if (r) r.onclick=()=>akRefresh(true);
   const s=$("#aks"); if (s) s.onclick=akSendBox;
@@ -882,6 +916,67 @@ function writtenList(list, label, back, openId){
   const o=$("#oth"); if (o) o.onclick=()=>writtenList(list,label,back);
   bind(); scrollTo(0,0);
 }
+/* ---------- AI marking: calls Claude straight from the browser with the user's own API key ----------
+   The key lives only in this device's localStorage (never synced). One call per marking, Claude Sonnet 5.5 at low effort:
+   roughly 1-2k tokens in and a few hundred out, so about a penny or less per question. A result is kept with the answer
+   (S.w[key].ai) and reused while the answer text is unchanged, so re-opening a question costs nothing. */
+const AIK="ib-ai-key", AIM="claude-sonnet-5-5";
+const aiKey=()=>localStorage.getItem(AIK)||"";
+const plain=s=>String(s??"").replace(/<[^>]+>/g," ").replace(/&nbsp;/g," ").replace(/\s+/g," ").trim();
+function aiBox(then){
+  const m=document.createElement("div"); m.className="modal";
+  m.innerHTML=`<div class="card"><h2>AI marking</h2>
+    <p class="small mute">Paste an Anthropic API key. It stays on this device only: paste it on your phone too if you want AI marking there.
+      Marking uses Claude Sonnet, about a penny per question.</p>
+    <p class="small"><a href="https://console.anthropic.com/settings/keys" target="_blank" rel="noopener">make a key ↗</a> · add a few pounds of credit under Billing</p>
+    <input class="in" id="aik" placeholder="sk-ant-…" autocomplete="off" value="">
+    <div class="row" style="justify-content:space-between;margin-top:12px"><button class="btn ghost sm" data-n>close</button><span class="row">${aiKey()?`<button class="btn ghost sm" data-off>remove key</button>`:""}<button class="btn sm" data-y>save</button></span></div></div>`;
+  document.body.appendChild(m);
+  m.querySelector("[data-n]").onclick=()=>m.remove();
+  const off=m.querySelector("[data-off]"); if (off) off.onclick=()=>{ localStorage.removeItem(AIK); m.remove(); toast("key removed"); };
+  m.querySelector("[data-y]").onclick=()=>{ const k=m.querySelector("#aik").value.trim(); if (!k) return; localStorage.setItem(AIK,k); m.remove(); toast("AI marking on"); if (then) then(); };
+}
+async function aiMark(q, ans){
+  const bands=!!q.bands, wantModel=q.m>=6 && !q.model && !(q.models||[]).length;
+  const subj=(DB.subjects.find(s=>s.id===S.subj)||{}).name||"";
+  const scheme=bands ? q.bands.map((b,i)=>`${i}. [${b.r} marks] ${b.d.map(plain).join(" / ")}`).join("\n")
+                     : q.ms.map((x,i)=>`${i}. ${plain(x)}`).join("\n");
+  const ctx=q.ctx?plain(q.ctx).slice(0,5000):"";
+  const ask = bands
+    ? `Return: band = the number of the band this answer reaches; mark = the mark inside that band's range you would give; notes = up to 3 short sentences, each naming one concrete thing that would lift it to the next band; feedback = one or two sentences on the single most useful fix.`
+    : `Return: awarded = the numbers of the markscheme points this answer clearly makes; notes = for each markscheme point in order, one short sentence: quote the few words that earned it, or say what was missing; feedback = one or two sentences on the single most useful fix (a missed demand of the command term, a point too vague to credit, or far more words than the marks need).`;
+  const user=`Subject: IB ${subj}
+Question (${q.m} marks): ${plain(q.q)}
+${ctx?`Source / context: ${ctx}\n`:""}${bands?"Markbands":"Markscheme points"} (numbered from 0):
+${scheme}
+${q.tip?`Examiner tip: ${plain(q.tip)}\n`:""}
+Student answer:
+"""
+${ans}
+"""
+
+${ask}
+${wantModel?`model = a full-mark answer to this question, written the way a strong IB student would write it in exam conditions (about ${q.m*30} words, plain text, paragraphs separated by blank lines).`:`model = an empty string.`}`;
+  const props = bands
+    ? {band:{type:"integer"}, mark:{type:"integer"}, notes:{type:"array",items:{type:"string"}}, feedback:{type:"string"}, model:{type:"string"}}
+    : {awarded:{type:"array",items:{type:"integer"}}, notes:{type:"array",items:{type:"string"}}, feedback:{type:"string"}, model:{type:"string"}};
+  const res=await fetch("https://api.anthropic.com/v1/messages",{method:"POST",headers:{
+      "content-type":"application/json","x-api-key":aiKey(),"anthropic-version":"2026-10-21",
+      "anthropic-beta":"server-side-fallback-2026-07-01","anthropic-dangerous-direct-browser-access":"true"},
+    body:JSON.stringify({model:AIM, max_tokens:4000, fallbacks:"default",
+      output_config:{effort:"low", format:{type:"json_schema", schema:{type:"object", properties:props, required:Object.keys(props), additionalProperties:false}}},
+      system:"You are an experienced, strict but fair IB examiner. Mark exactly as the markscheme says: credit a point only when the answer clearly makes it (equivalent wording is fine; vague, implied or merely listed ideas are not). Never award more than the question's marks. Speak to the student as \"you\", briefly and concretely.",
+      messages:[{role:"user",content:user}]})});
+  const j=await res.json().catch(()=>({}));
+  if (!res.ok) throw new Error(res.status===401?"that API key didn't work":(j.error&&j.error.message)||("error "+res.status));
+  if (j.stop_reason==="refusal") throw new Error("Claude declined to mark this one");
+  const t=(j.content||[]).find(c=>c.type==="text"); if (!t) throw new Error("no answer came back");
+  const o=JSON.parse(t.text);
+  if (bands) o.band=Math.max(0,Math.min(q.bands.length-1,o.band|0));
+  else o.awarded=[...new Set((o.awarded||[]).filter(i=>Number.isInteger(i)&&i>=0&&i<q.ms.length))];
+  return {...o, ans, at:Date.now()};
+}
+
 function writtenQ(q, list, label, back){
   const sid=S.subj, key=qk(sid,q.id), prev=S.w[key];
   const listHash=location.hash.split("/").slice(0,-1).join("/");
@@ -891,51 +986,76 @@ function writtenQ(q, list, label, back){
    <div class="qtext">${fmt(q.q)} <span class="mark">[${q.m}]</span></div>
    <textarea class="ans" id="ta" placeholder="Write your answer. Aim for ${q.m} clear, separate points…">${esc(prev&&prev.ans||"")}</textarea>
    <div class="hint" id="wc"></div><div id="fb"></div>
-   <div class="actions"><span class="hint">${prev?`Best so far: ${prev.best}/${q.m}`:""}</span><button class="btn" id="sub">Show markscheme</button></div></div>`;
-  const ta=$("#ta"), wc=()=>{ const n=ta.value.trim().split(/\s+/).filter(Boolean).length; $("#wc").textContent=plural(n,"word"); };
+   <div class="actions"><span class="hint">${prev&&prev.n?`Best so far: ${prev.best}/${q.m}`:""}</span><span class="row"><button class="btn ghost" id="sub">mark it myself</button><button class="btn" id="ai">AI mark</button></span></div></div>`;
+  const ta=$("#ta"), wc=()=>{ const n=ta.value.trim().split(/\s+/).filter(Boolean).length; $("#wc").textContent=plural(n,"word")+(n>q.m*35?` · that's long for ${q.m} marks`:""); };
   ta.oninput=()=>{ wc(); S.w[key]={...(S.w[key]||{best:0}),ans:ta.value,t:Date.now()}; save(); }; wc();
   $("#bk").onclick=()=>go(listHash);
-  $("#sub").onclick=()=>{ if(q.lk) return msLockBox(); if(q.bands) return bandMark(); msMark(); };
+  const show=()=>q.bands?bandMark():msMark();
+  $("#sub").onclick=()=>{ if(q.lk) return msLockBox(); show(); };
+  $("#ai").onclick=()=>{ if(q.lk) return msLockBox(); if(!ta.value.trim()) return toast("write an answer first");
+    if (!aiKey()) return aiBox(()=>$("#ai").click()); show(); runAI(); };
+  let api=null;   // set by msMark / bandMark: how to apply an AI result to the boxes
+  async function runAI(){
+    const ans=ta.value.trim(), old=S.w[key]&&S.w[key].ai;
+    if (old && old.ans===ans) return api(old);
+    const st=$("#aist"); if (st) st.innerHTML=`<p class="hint">marking…</p>`;
+    try { const r=await aiMark(q, ans); S.w[key]={...(S.w[key]||{best:0}), ai:r}; save(); api(r); }
+    catch(e){ if (st) st.innerHTML=`<p class="hint" style="color:var(--bad)">${esc(e.message||String(e))}</p>`; }
+  }
+  const aiOut=(r,head)=>`<div class="aifb"><p class="lab">AI examiner · ${head}</p><p>${esc(r.feedback||"")}</p>
+    ${r.model?`<details style="margin-top:6px"><summary class="lab" style="cursor:pointer">Model answer (written by AI, not official)</summary><p style="white-space:pre-line;margin-top:6px">${esc(r.model)}</p></details>`:""}
+    <p class="hint">Disagree? Change the ticks before you save.</p></div>`;
   function bandMark(){
     let pick=null;
     $("#fb").innerHTML=`<div class="fb"><h4>Markbands: pick the band your answer reaches</h4>
       ${!ta.value.trim()?`<p style="color:var(--bad)">You left this blank. Try writing something first: it sticks better.</p>`:""}
+      <div id="aist"></div>
       <div class="ms">${q.bands.map((b,i)=>`<button class="msi" data-i="${i}"><span class="box">${esc(b.r)}</span><span>${b.d.map(fmt).join("<br>")}</span></button>`).join("")}</div>
       ${(q.models||[]).length?`<details style="margin-top:10px"><summary class="lab" style="cursor:pointer">Sample answers at each mark (${q.models.length})</summary>${q.models.map(m=>`<div class="ctx" style="white-space:pre-line;margin-top:8px">${fmt(m)}</div>`).join("")}</details>`:""}</div>`;
-    const btn=$("#sub"); btn.textContent="Pick a band"; btn.disabled=true;
-    app.querySelectorAll(".msi").forEach(b=>b.onclick=()=>{ app.querySelectorAll(".msi").forEach(x=>x.classList.remove("on")); b.classList.add("on"); pick=q.bands[+b.dataset.i]; btn.disabled=false; btn.textContent=`Save ${pick.top}/${q.m} →`; });
-    btn.onclick=()=>{ if(pick) finish(pick.top); };
-  }
-  function finish(got){
-    const r=S.w[key]||{best:0};
-    S.w[key]={...r,t:Date.now(),ans:ta.value,best:Math.max(r.best||0,got),last:got,n:(r.n||0)+1}; save(); bump("w");
-    app.querySelectorAll(".msi").forEach(b=>b.disabled=true);
-    const nx=suggestNext(list, q);
-    $(".actions").innerHTML=`<span class="hint">Saved: ${got}/${q.m}</span><span class="row"><button class="btn ghost" id="bl">all questions</button>${nx?`<button class="btn" id="nq">next →</button>`:""}</span>`;
-    $("#bl").onclick=()=>go(listHash);
-    if (nx) $("#nq").onclick=()=>go(listHash+"/"+encodeURIComponent(nx.id));
+    const btn=$("#sub"), aib=$("#ai"); aib.remove(); btn.className="btn"; btn.textContent="Pick a band"; btn.disabled=true;
+    let got=null;
+    const choose=(i,mark)=>{ app.querySelectorAll(".msi").forEach(x=>x.classList.toggle("on",+x.dataset.i===i)); pick=q.bands[i];
+      got=mark??pick.top; btn.disabled=false; btn.textContent=`Save ${got}/${q.m} →`; };
+    app.querySelectorAll(".msi").forEach(b=>b.onclick=()=>choose(+b.dataset.i));
+    api=r=>{ const b=q.bands[r.band], lo=+(String(b.r).split(/[^0-9]+/)[0])||0, mk=Math.max(lo,Math.min(b.top,r.mark|0));
+      choose(r.band, mk);
+      $("#aist").innerHTML=aiOut(r, `band ${esc(b.r)} · ${mk}/${q.m}`)+((r.notes||[]).length?`<ul class="ainotes">${r.notes.map(n=>`<li>${esc(n)}</li>`).join("")}</ul>`:""); };
+    btn.onclick=()=>{ if(pick) finish(got, []); };
   }
   function msMark(){
     const ticks=new Set();
     $("#fb").innerHTML=`<div class="fb"><h4>Markscheme: tick the points you clearly made</h4>
       ${!ta.value.trim()?`<p style="color:var(--bad)">You left this blank. Try writing something first: it sticks better.</p>`:""}
-      <div class="ms">${q.ms.map((x,i)=>`<button class="msi" data-i="${i}"><span class="box"></span><span>${fmt(x)}${prev&&prev.miss&&prev.miss.includes(i)?` <span class="tag">missed last time</span>`:""}</span></button>`).join("")}</div>
+      <div id="aist"></div>
+      <div class="ms">${q.ms.map((x,i)=>`<button class="msi" data-i="${i}"><span class="box"></span><span>${fmt(x)}${prev&&prev.miss&&prev.miss.includes(i)?` <span class="tag">missed last time</span>`:""}<small class="why"></small></span></button>`).join("")}</div>
       ${q.tip?`<p style="margin-top:10px"><span class="lab">Tip</span><br>${fmt(q.tip)}</p>`:""}
       ${q.model?`<details style="margin-top:10px"><summary class="lab" style="cursor:pointer">Model answer</summary><p style="white-space:pre-line">${fmt(q.model)}</p></details>`:""}
       <p class="hint">${q.ms.length} points listed for ${q.m} marks${q.ms.length>q.m?": you only need "+q.m:""}.</p></div>`;
-    const btn=$("#sub"); const upd=()=>btn.textContent=`Save ${Math.min(ticks.size,q.m)}/${q.m} →`; upd();
-    app.querySelectorAll(".msi").forEach(b=>b.onclick=()=>{ const i=+b.dataset.i; ticks.has(i)?ticks.delete(i):ticks.add(i); b.classList.toggle("on"); b.querySelector(".box").textContent=ticks.has(i)?"✓":""; upd(); });
+    const btn=$("#sub"), aib=$("#ai"); btn.className="btn";
+    const upd=()=>btn.textContent=`Save ${Math.min(ticks.size,q.m)}/${q.m} →`; upd();
+    aib.className="btn ghost"; aib.onclick=()=>{ if(!ta.value.trim()) return toast("write an answer first"); if(!aiKey()) return aiBox(runAI); runAI(); };
+    const set=(i,on)=>{ const b=app.querySelector(`.msi[data-i="${i}"]`); on?ticks.add(i):ticks.delete(i); b.classList.toggle("on",on); b.querySelector(".box").textContent=on?"✓":""; };
+    app.querySelectorAll(".msi").forEach(b=>b.onclick=()=>{ const i=+b.dataset.i; set(i,!ticks.has(i)); upd(); });
+    api=r=>{ q.ms.forEach((_,i)=>set(i, r.awarded.includes(i)));
+      app.querySelectorAll(".msi").forEach(b=>{ const n=(r.notes||[])[+b.dataset.i]; b.querySelector(".why").textContent=n||""; });
+      upd(); aib.remove();
+      $("#aist").innerHTML=aiOut(r, `${Math.min(r.awarded.length,q.m)}/${q.m}`); };
     btn.onclick=()=>{
-      const got=Math.min(ticks.size,q.m), r=S.w[key]||{best:0};
-      const miss=got<q.m ? q.ms.map((_,i)=>i).filter(i=>!ticks.has(i)) : [];   // markscheme points not made, for "you should know"
-      S.w[key]={...r,t:Date.now(),ans:ta.value,best:Math.max(r.best||0,got),last:got,n:(r.n||0)+1,miss}; save(); bump("w");
-      app.querySelectorAll(".msi").forEach(b=>b.disabled=true);
-      const nx=suggestNext(list, q);
-      $(".actions").innerHTML=`<span class="hint">Saved: ${got}/${q.m}</span><span class="row"><button class="btn ghost" id="bl">all questions</button>${nx?`<button class="btn" id="nq">next →</button>`:""}</span>`;
-      $("#bl").onclick=()=>go(listHash);
-      if (nx) $("#nq").onclick=()=>go(listHash+"/"+encodeURIComponent(nx.id));
+      const got=Math.min(ticks.size,q.m);
+      finish(got, got<q.m ? q.ms.map((_,i)=>i).filter(i=>!ticks.has(i)) : []);   // markscheme points not made, for "you should know"
     };
-  };
+  }
+  function finish(got, miss){
+    const r=S.w[key]||{best:0};
+    S.w[key]={...r,t:Date.now(),dt:Date.now(),ans:ta.value,best:Math.max(r.best||0,got),last:got,n:(r.n||0)+1,miss}; save(); bump("w"); bump("wm", q.m);
+    app.querySelectorAll(".msi").forEach(b=>b.disabled=true);
+    const nx=suggestNext(list, q), d=dayRec(), left=WT-(d.wm||0), ws=(d.plan&&d.plan.ws||[]).map(planQ).filter(Boolean);
+    const plan=ws.find(Q=>{ const x=S.w[qk(Q.sid,Q.id)]; return !(x&&x.dt&&dayKey(new Date(x.dt))===dayKey()); });
+    $(".actions").innerHTML=`<span class="hint">Saved: ${got}/${q.m} · ${left>0?`${left} marks left today`:"today's 15 marks done"}</span><span class="row"><button class="btn ghost" id="bl">all questions</button>${plan&&left>0?`<button class="btn" id="tq">next today →</button>`:nx?`<button class="btn" id="nq">next →</button>`:""}</span>`;
+    $("#bl").onclick=()=>go(listHash);
+    const tq=$("#tq"); if (tq) tq.onclick=()=>go(`#/${plan.sid}/u/${plan.file}/written/${encodeURIComponent(plan.id)}`);
+    const nq=$("#nq"); if (nq) nq.onclick=()=>go(listHash+"/"+encodeURIComponent(nx.id));
+  }
   scrollTo(0,0);
 }
 
