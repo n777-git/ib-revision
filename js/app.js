@@ -63,16 +63,17 @@ function record(subj, item, ok){
 let CLOUD = null; const DIRTY = new Set();
 const tOf = v => typeof v === "number" ? Math.abs(v) : (v && v.t) || 0;
 function sliceOf(sid){
-  if (sid==="_me") return {day:S.day||{}, akw:S.akw||null, mskey:S.mskey||null};
+  if (sid==="_me") return {day:S.day||{}, akw:S.akw||null, mskey:S.mskey||null, wt:S.wt||null};
   const p = sid + ":", pick = m => Object.fromEntries(Object.entries(m||{}).filter(([k]) => k.startsWith(p)));
   return {q: pick(S.q), w: pick(S.w), fc: pick(S.fc), rd: pick(S.rd), p1: S.p1[sid] || null, rs: (S.rs||{})[sid] || 0};
 }
 function mergeIn(sid, R){
   if (sid==="_me"){ let ch=false; S.day=S.day||{};
     if (R.akw && (!S.akw || (R.akw.t||0)>(S.akw.t||0))){ S.akw=R.akw; ch=true; }
+    if (R.wt && (!S.wt || (R.wt.t||0)>(S.wt.t||0))){ S.wt=R.wt; ch=true; }
     if (R.mskey && !S.mskey){ S.mskey=R.mskey; ch=true; msUnlock(R.mskey).then(ok=>{ if (ok) route(); }); }
     for (const [k,r] of Object.entries(R.day||{})){ const l=S.day[k]||{h:[]}; const m={...l};
-    for (const f of ["q","fc","w","wm","min","rd","t"]) if ((r[f]||0)>(l[f]||0)){ m[f]=r[f]; ch=true; }
+    for (const f of ["q","fc","w","wm","wt","min","rd","t"]) if ((r[f]||0)>(l[f]||0)){ m[f]=r[f]; ch=true; }
     if (r.ak && (!l.ak || (r.ak.t||0)>(l.ak.t||0))){ m.ak=r.ak; ch=true; }
     if (r.plan && (!l.plan || (r.plan.at||Infinity)<(l.plan.at||Infinity) || (r.plan.at===l.plan.at && r.plan.ws && !l.plan.ws))){ m.plan=r.plan; ch=true; }   // both devices keep the first plan made that day
     const h=[...new Set([...(l.h||[]),...(r.h||[])])]; if (h.length!==(l.h||[]).length) ch=true; m.h=h; S.day[k]=m; } return ch; }
@@ -324,9 +325,12 @@ const bindGo = el => el.querySelectorAll("[data-go]").forEach(b=>b.onclick=()=>g
 const CORE=[
   {k:"anki",  t:"anki", min:15, done:d=>(d.h||[]).includes("anki")||!!(d.ak&&d.ak.decks&&d.ak.decks.length&&d.ak.due===0)},
   {k:"read",  t:"read", min:20, done:d=>(d.h||[]).includes("read")||(d.rd||0)>0},
-  {k:"check", t:"exam questions", min:20, done:d=>d.wm!=null ? d.wm>=WT : (d.w||0)>0},   // old days without d.wm: one question was enough
+  {k:"check", t:"exam questions", min:20, done:d=>d.wm!=null ? d.wm>=(d.wt||WT()) : (d.w||0)>0},   // old days without d.wm: one question was enough
 ];
-const WT=15;   // exam-question marks a day (d.wm counts the marks of every question saved today)
+// exam-question marks a day: the user picks it on Today (S.wt={v,t}, synced in "_me"); d.wm counts the marks saved that day,
+// d.wt keeps the target that day had, so changing it later doesn't rewrite old days
+const WT=()=>(S.wt&&S.wt.v)||15;
+const checkMin=()=>Math.round(WT()*1.3/5)*5;   // ~1.3 min a mark, writing plus marking
 const findUnit=(sid,file)=>DB.subj[sid]&&DB.subj[sid].units.find(u=>u.file===file);
 const planRead=p=>{ if(!p||!p.read) return null; const u=findUnit(p.read.sid,p.read.file); return u&&readList(u,p.read.sid).find(i=>i.id===p.read.id)||null; };
 const planQ=w=>{ if(!w) return null; const u=findUnit(w.sid,w.file); const q=u&&(u.written||[]).find(q=>q.id===w.id); return q?{...w,u,q}:null; };
@@ -351,20 +355,21 @@ function makePlan(scores){
   return p;
 }
 /* about WT marks of exam questions: one per weak subtopic first, then the reading unit, then any subject in turn */
-function pickQs(scores, rd){
+function pickQs(scores, rd, keep=[]){
   const out=[], used=new Set(); let tot=0;
+  for (const x of keep){ const Q=planQ(x); if (Q&&!used.has(x.id)){ used.add(x.id); out.push(x); tot+=Q.q.m; } }   // already done today: stays in the list
   const add=x=>{ const Q=x&&planQ(x); if (!Q||used.has(x.id)) return false;
-    if (tot>0 && tot+Q.q.m>WT+3) { used.add(x.id); return false; }   // would overshoot a lot: skip it
+    if (tot>0 && tot+Q.q.m>WT()+3) { used.add(x.id); return false; }   // would overshoot a lot: skip it
     used.add(x.id); out.push(x); tot+=Q.q.m; return true; };
   // questions left over from the last 3 days' plans come first (marked c:1 so Today can say so)
-  for (let k=1;k<=3&&tot<WT-1;k++){ const dd=new Date(); dd.setDate(dd.getDate()-k); dd.setHours(0,0,0,0);
+  for (let k=1;k<=3&&tot<WT()-1;k++){ const dd=new Date(); dd.setDate(dd.getDate()-k); dd.setHours(0,0,0,0);
     const pd=S.day&&S.day[dayKey(dd)];
     for (const x of (pd&&pd.plan&&pd.plan.ws)||[]){ const r=S.w[qk(x.sid,x.id)];
       if (!(r&&r.dt&&r.dt>=dd.getTime())) add({sid:x.sid,file:x.file,id:x.id,c:1}); } }
-  for (let i=0;i<scores.length&&tot<WT-1;i++) add(pickQ(scores.slice(i,i+1), null, used));
-  for (let n=0;n<3&&tot<WT-1;n++) if (!add(pickQ([], rd, used))) break;
+  for (let i=0;i<scores.length&&tot<WT()-1;i++) add(pickQ(scores.slice(i,i+1), null, used));
+  for (let n=0;n<3&&tot<WT()-1;n++) if (!add(pickQ([], rd, used))) break;
   const sids=DB.subjects.map(s=>s.id).filter(id=>DB.subj[id]), day=Math.floor(Date.now()/864e5);
-  for (let guard=0, i=0; tot<WT-1 && guard<60; guard++, i++){
+  for (let guard=0, i=0; tot<WT()-1 && guard<60; guard++, i++){
     const sid=sids[(day+i)%sids.length], sub=DB.subj[sid]; if (!sub) continue;
     const all=sub.units.flatMap(u=>(u.written||[]).map(q=>({u,q})));
     const pr=q=>{ const r=S.w[qk(sid,q.id)]; return (!r||!r.n?0:1+(r.best||0)/q.m) + ((q.id.length*7+day)%5)/50; };   // small daily shuffle
@@ -407,7 +412,8 @@ async function todayPage(){
   const today=dayKey(), wm=d.wm||0;
   const didToday=Q=>{ const r=S.w[qk(Q.sid,Q.id)]; return !!(r&&r.dt&&dayKey(new Date(r.dt))===today); };
   const nextQ=WS.find(Q=>!didToday(Q));
-  const ckT=`<div class="task ${ok.check?"ok":""}"><label class="th2">${box("check")}<b>exam questions</b><em>${Math.min(wm,WT)}/${WT} marks</em></label>
+  const ckT=`<div class="task ${ok.check?"ok":""}"><label class="th2">${box("check")}<b>exam questions</b><em>~${checkMin()} min</em></label>
+    <div class="wtset"><button data-wt="-5" aria-label="fewer marks">−</button><b>${wm}/${WT()}</b><button data-wt="5" aria-label="more marks">+</button><span>marks today</span></div>
     ${WS.length?`<div class="eqs">${WS.map(Q=>{ const r=S.w[qk(Q.sid,Q.id)], dn=didToday(Q);
         return `<button class="eq ${dn?"dn":""}" data-go="#/${Q.sid}/u/${Q.file}/written/${encodeURIComponent(Q.id)}">${dot(Q.sid)}<span>${esc(String(Q.q.q).replace(/<[^>]+>/g,"").slice(0,90))}${String(Q.q.q).length>90?"…":""}</span><em>${dn&&r?`${r.last}/${Q.q.m}`:`${Q.c?"left over · ":""}[${Q.q.m}]`}</em></button>`; }).join("")}</div>
       ${nextQ?`<button class="btn sm" style="margin-top:8px" data-go="#/${nextQ.sid}/u/${nextQ.file}/written/${encodeURIComponent(nextQ.id)}">${wm?"next":"start"} →</button>`:""}`
@@ -418,7 +424,7 @@ async function todayPage(){
   const prog={rows:[
     {t:"anki", f:akF, v:A&&A.decks&&A.decks.length&&A.due?`${A.r} done · ${A.due} due`:(ok.anki?"done":"not yet")},
     {t:"read", f:ok.read?1:(rv?.5:0), v:ok.read?"done":"not yet"},
-    {t:"exam marks", f:Math.min(1,wm/WT), v:`${wm}/${WT}`}]};
+    {t:"exam marks", f:Math.min(1,wm/WT()), v:`${wm}/${WT()}`}]};
   prog.all=prog.rows.reduce((a,r)=>a+r.f,0)/prog.rows.length;
   const wk7=[...Array(7)].reduce((a,_,i)=>{ const x=new Date(); x.setDate(x.getDate()-i); const r=S.day&&S.day[dayKey(x)]; return a+(r&&r.wm||0); },0);
   // got more time?
@@ -436,8 +442,8 @@ async function todayPage(){
    <div class="hstreak"><span class="dots">${days}</span><p><b class="${st?"on":""}">${st?st+"-day streak":"no streak"}</b> · ${wk7} marks this week</p></div>
   </div>
   <div class="tgrid">
-   <section><h2>today's plan <span>about ${CORE.reduce((a,c)=>a+c.min,0)} min · ${done}/${CORE.length}</span></h2>
-    <div class="tasks">${akT}${rdT}${ckT}</div>
+   <section><h2>today's plan <span>about ${15+checkMin()+20} min · ${done}/${CORE.length}</span></h2>
+    <div class="tasks">${akT}${ckT}${rdT}</div>
    </section>
    <section>
     <h2>weakest right now</h2><div class="panel" id="weak">${scores.length?weakRows(scores.slice(0,5)):`<span class="mute small">nothing weak yet: do some anki, quizzes or exam questions</span>`}</div>
@@ -449,6 +455,11 @@ async function todayPage(){
   app.querySelectorAll("[data-h]").forEach(b=>b.onchange=()=>{ const r=dayRec(); r.h=r.h||[]; if(b.checked){ if(!r.h.includes(b.dataset.h)) r.h.push(b.dataset.h);} else r.h=r.h.filter(x=>x!==b.dataset.h); r.t=Date.now(); DIRTY.add("_me"); save(); todayPage(); });
   app.querySelectorAll("[data-rv]").forEach(b=>b.onclick=()=>{ const v=+b.dataset.rv; if (rdVal(it)<v) bump("rd"); S.rd[it.key]={v,t:Date.now()}; save(); const y=scrollY; todayPage().then(()=>scrollTo(0,y)); });
   bindGo(app);
+  app.querySelectorAll("[data-wt]").forEach(b=>b.onclick=()=>{
+    const v=Math.max(5,Math.min(100,WT()+ +b.dataset.wt)); S.wt={v,t:Date.now()}; const r=dayRec(); r.wt=v;
+    const keep=(r.plan.ws||[]).filter(x=>{ const w=S.w[qk(x.sid,x.id)]; return w&&w.dt&&dayKey(new Date(w.dt))===dayKey(); });
+    r.plan.ws=pickQs(scores, r.plan.read, keep); r.plan.w=r.plan.ws[0]||null; r.t=Date.now(); DIRTY.add("_me"); save();
+    const y=scrollY; todayPage().then(()=>scrollTo(0,y)); });
   $("#bkp").onclick=backupBox; { const sb=$("#syncb"); if (sb) sb.onclick=syncBox; }
   timerTick(); akPanel();
 }
@@ -1049,9 +1060,9 @@ function writtenQ(q, list, label, back){
     const r=S.w[key]||{best:0};
     S.w[key]={...r,t:Date.now(),dt:Date.now(),ans:ta.value,best:Math.max(r.best||0,got),last:got,n:(r.n||0)+1,miss}; save(); bump("w"); bump("wm", q.m);
     app.querySelectorAll(".msi").forEach(b=>b.disabled=true);
-    const nx=suggestNext(list, q), d=dayRec(), left=WT-(d.wm||0), ws=(d.plan&&d.plan.ws||[]).map(planQ).filter(Boolean);
+    const nx=suggestNext(list, q), d=dayRec(), left=WT()-(d.wm||0), ws=(d.plan&&d.plan.ws||[]).map(planQ).filter(Boolean);
     const plan=ws.find(Q=>{ const x=S.w[qk(Q.sid,Q.id)]; return !(x&&x.dt&&dayKey(new Date(x.dt))===dayKey()); });
-    $(".actions").innerHTML=`<span class="hint">Saved: ${got}/${q.m} · ${left>0?`${left} marks left today`:"today's 15 marks done"}</span><span class="row"><button class="btn ghost" id="bl">all questions</button>${plan&&left>0?`<button class="btn" id="tq">next today →</button>`:nx?`<button class="btn" id="nq">next →</button>`:""}</span>`;
+    $(".actions").innerHTML=`<span class="hint">Saved: ${got}/${q.m} · ${left>0?`${left} marks left today`:`today's ${WT()} marks done`}</span><span class="row"><button class="btn ghost" id="bl">all questions</button>${plan&&left>0?`<button class="btn" id="tq">next today →</button>`:nx?`<button class="btn" id="nq">next →</button>`:""}</span>`;
     $("#bl").onclick=()=>go(listHash);
     const tq=$("#tq"); if (tq) tq.onclick=()=>go(`#/${plan.sid}/u/${plan.file}/written/${encodeURIComponent(plan.id)}`);
     const nq=$("#nq"); if (nq) nq.onclick=()=>go(listHash+"/"+encodeURIComponent(nx.id));
