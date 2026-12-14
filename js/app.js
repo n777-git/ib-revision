@@ -21,6 +21,7 @@ async function loadSubject(id){
     (u.calc||[]).forEach((q,i)=>{ q.id = q.id || u.file+"-c"+(i+1); q.kind="calc"; q.unit=u.file });
     (u.written||[]).forEach((q,i)=>{ q.id = q.id || u.file+"-w"+(i+1); q.unit=u.file });
   });
+  injectGQ(id, units);
   const reading = BUNDLE[id + "/reading.json"] || null;   // what to read per subtopic (optional; built by tools/make-reading.ps1)
   return DB.subj[id] = {meta, units, reading};
 }
@@ -63,7 +64,7 @@ function record(subj, item, ok){
 let CLOUD = null; const DIRTY = new Set();
 const tOf = v => typeof v === "number" ? Math.abs(v) : (v && v.t) || 0;
 function sliceOf(sid){
-  if (sid==="_me") return {day:S.day||{}, akw:S.akw||null, mskey:S.mskey||null, wt:S.wt||null};
+  if (sid==="_me") return {day:S.day||{}, akw:S.akw||null, mskey:S.mskey||null, wt:S.wt||null, coach:S.coach||null, gq:S.gq||null};
   const p = sid + ":", pick = m => Object.fromEntries(Object.entries(m||{}).filter(([k]) => k.startsWith(p)));
   return {q: pick(S.q), w: pick(S.w), fc: pick(S.fc), rd: pick(S.rd), p1: S.p1[sid] || null, rs: (S.rs||{})[sid] || 0};
 }
@@ -71,6 +72,9 @@ function mergeIn(sid, R){
   if (sid==="_me"){ let ch=false; S.day=S.day||{};
     if (R.akw && (!S.akw || (R.akw.t||0)>(S.akw.t||0))){ S.akw=R.akw; ch=true; }
     if (R.wt && (!S.wt || (R.wt.t||0)>(S.wt.t||0))){ S.wt=R.wt; ch=true; }
+    if (R.coach && (!S.coach || (R.coach.t||0)>(S.coach.t||0))){ S.coach=R.coach; ch=true; }
+    for (const [k,l] of Object.entries(R.gq||{})){ S.gq=S.gq||{}; const mine=S.gq[k]=S.gq[k]||[];   // AI-written questions: union by id
+      for (const q of l) if (!mine.some(x=>x.id===q.id)){ mine.push(q); ch=true; } }
     if (R.mskey && !S.mskey){ S.mskey=R.mskey; ch=true; msUnlock(R.mskey).then(ok=>{ if (ok) route(); }); }
     for (const [k,r] of Object.entries(R.day||{})){ const l=S.day[k]||{h:[]}; const m={...l};
     for (const f of ["q","fc","w","wm","wt","min","rd","t"]) if ((r[f]||0)>(l[f]||0)){ m[f]=r[f]; ch=true; }
@@ -392,7 +396,7 @@ async function todayPage(){
   const ok=Object.fromEntries(CORE.map(c=>[c.k,c.done(d)])), done=CORE.filter(c=>ok[c.k]).length;
   const weakOf=(sid,file,sub)=>scores.find(x=>x.sid===sid&&x.u.file===file&&x.sub===sub);
   const days=[...Array(30)].map((_,i)=>{ const x=new Date(); x.setDate(x.getDate()-29+i); const sc=dayScore(S.day&&S.day[dayKey(x)]);
-    return `<i class="d ${sc>=1?"full":sc>=.66?"most":sc>=.33?"part":sc>0?"thin":""}"></i>`; }).join("");
+    return `<i class="d" style="--a:${Math.min(1,sc).toFixed(2)}" title="${dayKey(x)} · ${Math.round(sc*100)}%"></i>`; }).join("");
   const st=streak(), dot=sid=>{ const s=DB.subjects.find(z=>z.id===sid); return `<i class="sd" style="background:${s?s.color:"#888"}"></i>`; };
   const box=k=>`<input type="checkbox" data-h="${k}" ${ok[k]?"checked":""} ${k==="check"?"disabled":""}>`;
 
@@ -430,7 +434,9 @@ async function todayPage(){
   // got more time?
   const more=scores.filter(x=>!(it&&x.sid===it.sid&&x.u.file===it.u.file&&x.sub===it.s)).slice(0,3);
   const q2=pickQ(scores.slice(1), null, new Set(P.ws.map(x=>x.id))), Q2=planQ(q2), wu=scores[0];
+  const gx=scores.find(x=>x.sub&&!(x.u.written||[]).some(q=>q.s===x.sub&&!(S.w[qk(x.sid,q.id)]||{}).n));   // weak topic with no untried question left
   const extra=[
+    gx&&aiKey()?`<button class="wrow" data-gen="1">${dot(gx.sid).replace("sd","")}<span>new AI question: ${esc(gx.title)}</span><em style="color:var(--ink2)">bank used up</em></button>`:"",
     Q2?`<button class="wrow" data-go="#/${Q2.sid}/u/${Q2.file}/written/${encodeURIComponent(Q2.id)}">${dot(Q2.sid).replace("sd","")}<span>another exam question: ${esc(Q2.q.s||Q2.u.name)}</span><em style="color:var(--ink2)">${Q2.q.m} marks</em></button>`:"",
     wu?`<button class="wrow" data-go="#/${wu.sid}/u/${wu.u.file}">${dot(wu.sid).replace("sd","")}<span>quick quiz: ${esc(wu.u.name)}</span><em style="color:var(--ink2)">unit page</em></button>`:"",
   ].join("");
@@ -447,6 +453,7 @@ async function todayPage(){
    </section>
    <section>
     <h2>weakest right now</h2><div class="panel" id="weak">${scores.length?weakRows(scores.slice(0,5)):`<span class="mute small">nothing weak yet: do some anki, quizzes or exam questions</span>`}</div>
+    <h2 style="margin-top:18px">weekly check</h2><div class="panel coach" id="coach">${coachHtml()}</div>
     ${extra?`<h2 style="margin-top:18px">got more time?</h2><div class="panel" id="more">${extra}</div>`:""}
    </section>
   </div>
@@ -455,6 +462,11 @@ async function todayPage(){
   app.querySelectorAll("[data-h]").forEach(b=>b.onchange=()=>{ const r=dayRec(); r.h=r.h||[]; if(b.checked){ if(!r.h.includes(b.dataset.h)) r.h.push(b.dataset.h);} else r.h=r.h.filter(x=>x!==b.dataset.h); r.t=Date.now(); DIRTY.add("_me"); save(); todayPage(); });
   app.querySelectorAll("[data-rv]").forEach(b=>b.onclick=()=>{ const v=+b.dataset.rv; if (rdVal(it)<v) bump("rd"); S.rd[it.key]={v,t:Date.now()}; save(); const y=scrollY; todayPage().then(()=>scrollTo(0,y)); });
   bindGo(app);
+  const gb=app.querySelector("[data-gen]"); if (gb) gb.onclick=async()=>{ gb.querySelector("em").textContent="writing…"; gb.disabled=true;
+    try { const q=await genQ(gx); go(`#/${gx.sid}/u/${gx.u.file}/written/${encodeURIComponent(q.id)}`); } catch(e){ toast(e.message||String(e)); gb.disabled=false; gb.querySelector("em").textContent="try again"; } };
+  const coachUp=()=>{ const el=$("#coach"); if (el){ el.innerHTML=coachHtml(); const b=$("#crun"); if (b) b.onclick=async()=>{ b.textContent="checking…"; await coachRun(true); coachUp(); }; } };
+  coachUp();
+  if (aiKey() && (!S.coach || Date.now()-S.coach.t>6.5*864e5) && coachItems().length>=3) coachRun().then(ok=>{ if (ok) coachUp(); });
   app.querySelectorAll("[data-wt]").forEach(b=>b.onclick=()=>{
     const v=Math.max(5,Math.min(100,WT()+ +b.dataset.wt)); S.wt={v,t:Date.now()}; const r=dayRec(); r.wt=v;
     const keep=(r.plan.ws||[]).filter(x=>{ const w=S.w[qk(x.sid,x.id)]; return w&&w.dt&&dayKey(new Date(w.dt))===dayKey(); });
@@ -497,7 +509,7 @@ async function akWeak(){
   const again=a.map(i=>byId[i]).filter(Boolean), A=new Set(again);
   return {t:Date.now(), again, hard:h.map(i=>byId[i]).filter(k=>k&&!A.has(k))};
 }
-const ago=t=>{ const m=Math.round((Date.now()-t)/60000); return m<1?"just now":m<60?m+" min ago":Math.round(m/60)+"h ago"; };
+const ago=t=>{ const m=Math.round((Date.now()-t)/60000); return m<1?"just now":m<60?m+" min ago":m<1440?Math.round(m/60)+"h ago":Math.round(m/1440)+(m<2880?" day ago":" days ago"); };
 let akOpen=false;
 function akPanel(){
   const el=$("#anki"); if (!el) return;
@@ -947,6 +959,33 @@ function aiBox(then){
   const off=m.querySelector("[data-off]"); if (off) off.onclick=()=>{ localStorage.removeItem(AIK); m.remove(); toast("key removed"); };
   m.querySelector("[data-y]").onclick=()=>{ const k=m.querySelector("#aik").value.trim(); if (!k) return; localStorage.setItem(AIK,k); m.remove(); toast("AI marking on"); if (then) then(); };
 }
+const EXAMINER="You are an experienced, strict but fair IB examiner. Mark exactly as the markscheme says: credit a point only when the answer clearly makes it (equivalent wording is fine; vague, implied or merely listed ideas are not). Never award more than the question's marks. Speak to the student as \"you\", briefly and concretely.";
+/* one Messages API call that must return JSON with exactly these properties */
+async function aiCall(system, user, props, max=4000){
+  const res=await fetch("https://api.anthropic.com/v1/messages",{method:"POST",headers:{
+      "content-type":"application/json","x-api-key":aiKey(),"anthropic-version":"2026-10-21",
+      "anthropic-beta":"server-side-fallback-2026-07-01","anthropic-dangerous-direct-browser-access":"true"},
+    body:JSON.stringify({model:AIM, max_tokens:max, fallbacks:"default",
+      output_config:{effort:"low", format:{type:"json_schema", schema:{type:"object", properties:props, required:Object.keys(props), additionalProperties:false}}},
+      system, messages:[{role:"user",content:user}]})});
+  const j=await res.json().catch(()=>({}));
+  if (!res.ok) throw new Error(res.status===401?"that API key didn't work":(j.error&&j.error.message)||("error "+res.status));
+  if (j.stop_reason==="refusal") throw new Error("Claude declined this one");
+  if (j.stop_reason==="max_tokens") throw new Error("the answer was cut off: try again");
+  const t=(j.content||[]).find(c=>c.type==="text"); if (!t) throw new Error("no answer came back");
+  return JSON.parse(t.text);
+}
+/* the upgraded answer with the words the AI added highlighted (word-level LCS against your answer) */
+function wordDiff(a, b){
+  const A=a.split(/\s+/).filter(Boolean), B=b.split(/\s+/).filter(Boolean), n=A.length, m=B.length;
+  if (n*m>400000) return esc(b);
+  const norm=w=>w.toLowerCase().replace(/[^\p{L}\p{N}]/gu,"");
+  const L=Array.from({length:n+1},()=>new Uint16Array(m+1));
+  for (let i=n-1;i>=0;i--) for (let j=m-1;j>=0;j--) L[i][j]=norm(A[i])===norm(B[j])?L[i+1][j+1]+1:Math.max(L[i+1][j],L[i][j+1]);
+  const out=[]; let i=0,j=0;
+  while (j<m){ if (i<n&&norm(A[i])===norm(B[j])){ out.push(esc(B[j])); i++; j++; } else if (i<n&&L[i+1][j]>=L[i][j+1]) i++; else { out.push(`<mark>${esc(B[j])}</mark>`); j++; } }
+  return out.join(" ").replace(/<\/mark> <mark>/g," ");
+}
 async function aiMark(q, ans){
   const bands=!!q.bands, wantModel=q.m>=6 && !q.model && !(q.models||[]).length;
   const subj=(DB.subjects.find(s=>s.id===S.subj)||{}).name||"";
@@ -967,32 +1006,86 @@ ${ans}
 """
 
 ${ask}
+upgrade = the student's own answer, rewritten to full marks with as few changes as possible: keep their wording wherever it already earns credit, and only add or fix what the markscheme needs (plain text, same paragraphs).${bands?" For a long essay, keep it to the paragraphs that need changing, joined by \"…\".":""}
 ${wantModel?`model = a full-mark answer to this question, written the way a strong IB student would write it in exam conditions (about ${q.m*30} words, plain text, paragraphs separated by blank lines).`:`model = an empty string.`}`;
   const props = bands
-    ? {band:{type:"integer"}, mark:{type:"integer"}, notes:{type:"array",items:{type:"string"}}, feedback:{type:"string"}, model:{type:"string"}}
-    : {awarded:{type:"array",items:{type:"integer"}}, notes:{type:"array",items:{type:"string"}}, feedback:{type:"string"}, model:{type:"string"}};
-  const res=await fetch("https://api.anthropic.com/v1/messages",{method:"POST",headers:{
-      "content-type":"application/json","x-api-key":aiKey(),"anthropic-version":"2026-10-21",
-      "anthropic-beta":"server-side-fallback-2026-07-01","anthropic-dangerous-direct-browser-access":"true"},
-    body:JSON.stringify({model:AIM, max_tokens:4000, fallbacks:"default",
-      output_config:{effort:"low", format:{type:"json_schema", schema:{type:"object", properties:props, required:Object.keys(props), additionalProperties:false}}},
-      system:"You are an experienced, strict but fair IB examiner. Mark exactly as the markscheme says: credit a point only when the answer clearly makes it (equivalent wording is fine; vague, implied or merely listed ideas are not). Never award more than the question's marks. Speak to the student as \"you\", briefly and concretely.",
-      messages:[{role:"user",content:user}]})});
-  const j=await res.json().catch(()=>({}));
-  if (!res.ok) throw new Error(res.status===401?"that API key didn't work":(j.error&&j.error.message)||("error "+res.status));
-  if (j.stop_reason==="refusal") throw new Error("Claude declined to mark this one");
-  const t=(j.content||[]).find(c=>c.type==="text"); if (!t) throw new Error("no answer came back");
-  const o=JSON.parse(t.text);
+    ? {band:{type:"integer"}, mark:{type:"integer"}, notes:{type:"array",items:{type:"string"}}, feedback:{type:"string"}, upgrade:{type:"string"}, model:{type:"string"}}
+    : {awarded:{type:"array",items:{type:"integer"}}, notes:{type:"array",items:{type:"string"}}, feedback:{type:"string"}, upgrade:{type:"string"}, model:{type:"string"}};
+  const o=await aiCall(EXAMINER, user, props, 6000);
   if (bands) o.band=Math.max(0,Math.min(q.bands.length-1,o.band|0));
   else o.awarded=[...new Set((o.awarded||[]).filter(i=>Number.isInteger(i)&&i>=0&&i<q.ms.length))];
   return {...o, ans, at:Date.now()};
+}
+
+/* ---------- weekly pattern check: one AI call a week over the last 14 days of marked answers ----------
+   Kept in S.coach {t, n, p:[{h,d}], f} and synced in "_me". Runs by itself on Today when it's a week old
+   and this device has an API key. */
+const findQ=(sid,id)=>{ const sub=DB.subj[sid]; if (!sub) return null; for (const u of sub.units){ const q=(u.written||[]).find(x=>x.id===id); if (q) return {u,q}; } return null; };
+function coachItems(){
+  const out=[], since=Date.now()-14*864e5;
+  for (const [k,r] of Object.entries(S.w||{})){ if (!r||!r.dt||r.dt<since||!r.ans) continue;
+    const i=k.indexOf(":"), sid=k.slice(0,i), f=findQ(sid,k.slice(i+1)); if (!f) continue;
+    out.push({sid, q:f.q, r}); }
+  return out.sort((a,b)=>b.r.dt-a.r.dt).slice(0,20);
+}
+let coachBusy=false, coachLast=0;   // coachLast: an automatic run is tried at most every 10 min, so a failing key doesn't loop
+async function coachRun(force){
+  if (!force && Date.now()-coachLast<6e5) return false; coachLast=Date.now();
+  const items=coachItems(); if (coachBusy||items.length<3||!aiKey()) return false; coachBusy=true;
+  const user=`These are an IB student's recent exam answers, each with the marks they got and the markscheme points they missed.
+
+${items.map((x,i)=>`#${i+1} ${(DB.subjects.find(s=>s.id===x.sid)||{}).name||x.sid} · ${x.q.m} marks · got ${x.r.last??x.r.best}/${x.q.m}
+Question: ${plain(x.q.q).slice(0,300)}
+Missed: ${(x.r.miss||[]).map(i=>plain((x.q.ms||[])[i]||"")).filter(Boolean).join(" | ")||"(nothing listed)"}
+Answer: ${String(x.r.ans).slice(0,700)}`).join("\n\n")}
+
+Find the habits that cost them marks across several answers (not one-off content gaps). Return: patterns = up to 3 items, each h = a short name for the habit (max 6 words) and d = one or two sentences saying what they do and exactly what to do instead; focus = one sentence: the single thing to work on this week.`;
+  try { const o=await aiCall("You are an experienced IB examiner coaching one student. Be specific and blunt, speak to them as \"you\", no praise padding.", user,
+      {patterns:{type:"array",items:{type:"object",properties:{h:{type:"string"},d:{type:"string"}},required:["h","d"],additionalProperties:false}}, focus:{type:"string"}}, 3000);
+    S.coach={t:Date.now(), n:items.length, p:(o.patterns||[]).slice(0,3), f:o.focus||""}; DIRTY.add("_me"); save(); return true; }
+  catch(e){ toast("weekly check: "+(e.message||e)); return false; }
+  finally { coachBusy=false; }
+}
+function coachHtml(){
+  const C=S.coach, n=coachItems().length;
+  if (!C) return `<span class="mute small">${n<3?`after ${3-n} more marked answer${3-n===1?"":"s"} this shows what keeps costing you marks`:aiKey()?"checking your answers…":"needs AI marking turned on (paste your key on any question)"}</span>`;
+  return `${C.f?`<p class="cfocus">${esc(C.f)}</p>`:""}${C.p.map(x=>`<div class="cpat"><b>${esc(x.h)}</b><span>${esc(x.d)}</span></div>`).join("")}
+    <p class="small mute" style="margin:8px 0 0">from ${C.n} answers · ${ago(C.t)}${aiKey()&&n>=3?` · <button class="linkb" id="crun">check again</button>`:""}</p>`;
+}
+
+/* ---------- AI-written questions for weak topics whose question bank has run out ----------
+   Kept in S.gq {"<sid>:<unit file>": [question,...]} (synced in "_me") and slotted into the unit's written list on load. */
+function injectGQ(sid, units){
+  for (const u of units){ const list=(S.gq||{})[sid+":"+u.file]; if (!list) continue; u.written=u.written||[];
+    for (const q of list) if (!u.written.some(x=>x.id===q.id)) u.written.push({...q, unit:u.file}); }
+}
+async function genQ(x){
+  const st=(x.u.subtopics||[]).find(t=>t.id===x.sub)||{};
+  const terms=(st.terms||[]).map(t=>Array.isArray(t)?t.join(": "):t&&t.value?t.value.join(": "):plain(t)).join("\n");
+  const have=(x.u.written||[]).filter(q=>q.s===x.sub).map(q=>"- "+plain(q.q)).join("\n");
+  const subj=(DB.subjects.find(s=>s.id===x.sid)||{}).name||x.sid;
+  const user=`Write one new IB ${subj} exam question on "${x.sub} ${st.title||x.title}", using only this content from the student's notes:
+${plain(st.intro)}
+${(st.points||[]).map(p=>"- "+plain(p)).join("\n")}
+${terms}
+
+Questions they have already done on this topic (write a different one):
+${have||"(none)"}
+
+Return: q = the question text, with a short scenario first if the question type needs one; m = marks (2 to 6); ct = its IB command term; ms = the markscheme, one point per item, at least m items, worded like an IB markscheme; tip = one sentence on how to get full marks.`;
+  const o=await aiCall("You write IB exam questions and markschemes in the exact style of real IB papers for this subject.", user,
+    {q:{type:"string"}, m:{type:"integer"}, ct:{type:"string"}, ms:{type:"array",items:{type:"string"}}, tip:{type:"string"}}, 3000);
+  const q={id:"ai-"+Date.now().toString(36), s:x.sub, m:Math.max(1,Math.min(10,o.m|0)), ct:o.ct, q:o.q, ms:(o.ms||[]).filter(Boolean), tip:o.tip, ai:1};
+  S.gq=S.gq||{}; const k=x.sid+":"+x.u.file; (S.gq[k]=S.gq[k]||[]).push(q); DIRTY.add("_me"); save();
+  injectGQ(x.sid, DB.subj[x.sid].units);
+  return q;
 }
 
 function writtenQ(q, list, label, back){
   const sid=S.subj, key=qk(sid,q.id), prev=S.w[key];
   const listHash=location.hash.split("/").slice(0,-1).join("/");
   app.innerHTML=`<button class="back" id="bk">← ${esc(label)} written questions</button>
-   <div class="card" style="margin-top:8px"><div class="row"><span class="tag acc">${esc(q.s||"")}</span><span class="tag">${q.m} marks</span>${q.ct?`<span class="tag">${esc(q.ct)}</span>`:""}</div>
+   <div class="card" style="margin-top:8px"><div class="row"><span class="tag acc">${esc(q.s||"")}</span><span class="tag">${q.m} marks</span>${q.ai?`<span class="tag">AI-written</span>`:""}${q.ct?`<span class="tag">${esc(q.ct)}</span>`:""}</div>
    ${q.ctx?`<div class="ctx">${q.ctxTitle?`<b>${esc(q.ctxTitle)}</b>`:""}${q.ctxHtml?q.ctx:fmt(q.ctx)}</div>`:(q.ctxTitle?`<div class="ctx"><b>${esc(q.ctxTitle)}</b></div>`:"")}
    <div class="qtext">${fmt(q.q)} <span class="mark">[${q.m}]</span></div>
    <textarea class="ans" id="ta" placeholder="Write your answer. Aim for ${q.m} clear, separate points…">${esc(prev&&prev.ans||"")}</textarea>
@@ -1014,6 +1107,7 @@ function writtenQ(q, list, label, back){
     catch(e){ if (st) st.innerHTML=`<p class="hint" style="color:var(--bad)">${esc(e.message||String(e))}</p>`; }
   }
   const aiOut=(r,head)=>`<div class="aifb"><p class="lab">AI examiner · ${head}</p><p>${esc(r.feedback||"")}</p>
+    ${r.upgrade?`<details style="margin-top:6px" open><summary class="lab" style="cursor:pointer">Your answer, upgraded (added words highlighted)</summary><p class="upg">${wordDiff(r.ans||"", r.upgrade)}</p></details>`:""}
     ${r.model?`<details style="margin-top:6px"><summary class="lab" style="cursor:pointer">Model answer (written by AI, not official)</summary><p style="white-space:pre-line;margin-top:6px">${esc(r.model)}</p></details>`:""}
     <p class="hint">Disagree? Change the ticks before you save.</p></div>`;
   function bandMark(){
