@@ -888,7 +888,8 @@ function readingPage(u){
 /* ---------- flashcards ---------- */
 function deck(u, sid=S.subj){
   // flashcards use the hand-picked topic terms; the long glossary list only feeds them when a unit has no topic terms
-  const own=(u.subtopics||[]).some(s=>(s.terms||[]).length), terms=allTerms(u).filter(x=>x.s||!own);
+  // English: quote cards only (the user found concept/theme term cards useless); terms still show on the notes pages
+  const own=(u.subtopics||[]).some(s=>(s.terms||[]).length), terms=sid==="english"?[]:allTerms(u).filter(x=>(x.s||!own)&&!(u.nocard||[]).includes(x.t));   // nocard: obvious terms cut on 14 Dec
   const cards=[...terms.map(x=>({id:"t:"+x.t,f:x.t,b:x.d,s:x.s})),...(u.cards||[]).map((c,i)=>({id:"c"+i,f:c[0],b:c[1],s:c[2]||""}))];
   return cards.map(c=>({...c,key:qk(sid,u.file+"/"+c.id)}));
 }
