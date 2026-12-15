@@ -893,7 +893,7 @@ function deck(u, sid=S.subj){
   // u.deck (15 Dec): hand-cut exam-useful cards [front, back, subtopic, example/study line]; replaces term cards for that unit.
   // Cut terms stay in the notes and glossary, so any can be added back to the deck later.
   // English quote cards with a 4th element are fill-the-gap: those words are blanked on the front.
-  const gap=(q,w)=>q.replace(w, w.split(/\s+/).map(()=>"_____").join(" "));
+  const gap=(q,w)=>String(w).split(";").reduce((t,x)=>t.replace(x, x.split(/\s+/).map(()=>"_____").join(" ")),q);
   const cards=u.deck ? u.deck.map(c=>({id:"d:"+c[0],f:c[0],b:c[1]+(c[3]?"\n\n"+c[3]:""),s:c[2]||""}))
     : terms.map(x=>({id:"t:"+x.t,f:x.t,b:x.d,s:x.s}));
   cards.push(...(u.cards||[]).map((c,i)=>({id:"c"+i, f:c[3]?c[0]+"\n\n"+gap(String(c[1]).split("\n\n")[0],c[3]):c[0], b:c[1], s:c[2]||""})));
