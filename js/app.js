@@ -338,10 +338,13 @@ const checkMin=()=>Math.round(WT()*1.3/5)*5;   // ~1.3 min a mark, writing plus 
 const findUnit=(sid,file)=>DB.subj[sid]&&DB.subj[sid].units.find(u=>u.file===file);
 const planRead=p=>{ if(!p||!p.read) return null; const u=findUnit(p.read.sid,p.read.file); return u&&readList(u,p.read.sid).find(i=>i.id===p.read.id)||null; };
 const planQ=w=>{ if(!w) return null; const u=findUnit(w.sid,w.file); const q=u&&(u.written||[]).find(q=>q.id===w.id); return q?{...w,u,q}:null; };
+// a question answered before today rests: 7 days after any attempt, 28 days once it got full marks
+const qRest=(sid,q)=>{ const r=S.w[qk(sid,q.id)], t=r&&(r.dt||r.t); if (!t||dayKey(new Date(t))===dayKey()) return false;
+  const age=Date.now()-t; return age<7*864e5 || ((r.best||0)>=q.m && age<28*864e5); };
 function pickQ(scores, rd, not){
   const pr=(sid,q)=>{ const r=S.w[qk(sid,q.id)]; return !r||!r.n?0:1+(r.best||0)/q.m; };   // never tried first, then lowest best score
   const skip=q=>not instanceof Set ? not.has(q.id) : q.id===not;
-  const best=(sid,qs)=>qs.filter(q=>(q.ms||q.bands||q.lk)&&!skip(q)).sort((a,b)=>pr(sid,a)-pr(sid,b))[0];
+  const best=(sid,qs)=>qs.filter(q=>(q.ms||q.bands||q.lk)&&!skip(q)&&!qRest(sid,q)).sort((a,b)=>pr(sid,a)-pr(sid,b))[0];
   for (const x of scores){ const q=best(x.sid,(x.u.written||[]).filter(q=>q.s===x.sub)); if (q) return {sid:x.sid,file:x.u.file,id:q.id}; }
   if (rd){ const u=findUnit(rd.sid,rd.file); if (u){ const it=planRead({read:rd});
     const q=best(rd.sid,(u.written||[]).filter(q=>it&&it.s&&q.s===it.s))||best(rd.sid,u.written||[]); if (q) return {sid:rd.sid,file:u.file,id:q.id}; } }
@@ -377,7 +380,7 @@ function pickQs(scores, rd, keep=[]){
     const sid=sids[(day+i)%sids.length], sub=DB.subj[sid]; if (!sub) continue;
     const all=sub.units.flatMap(u=>(u.written||[]).map(q=>({u,q})));
     const pr=q=>{ const r=S.w[qk(sid,q.id)]; return (!r||!r.n?0:1+(r.best||0)/q.m) + ((q.id.length*7+day)%5)/50; };   // small daily shuffle
-    const c=all.filter(({q})=>(q.ms||q.bands||q.lk)&&!used.has(q.id)).sort((a,b)=>pr(a.q)-pr(b.q))[0];
+    const c=all.filter(({q})=>(q.ms||q.bands||q.lk)&&!used.has(q.id)&&!qRest(sid,q)).sort((a,b)=>pr(a.q)-pr(b.q))[0];
     if (c) add({sid, file:c.u.file, id:c.q.id});
   }
   return out;
@@ -391,7 +394,10 @@ async function todayPage(){
   const scores=await topicScores();
   const d=dayRec();
   if (!d.plan || (d.plan.read&&!planRead(d.plan)) || (d.plan.w&&!planQ(d.plan.w))){ d.plan=makePlan(scores); d.t=Date.now(); DIRTY.add("_me"); save(); }
-  if (!d.plan.ws || d.plan.ws.some(x=>!planQ(x))){ d.plan.ws=pickQs(scores, d.plan.read); d.plan.w=d.plan.ws[0]||null; d.t=Date.now(); DIRTY.add("_me"); save(); }
+  // re-pick if a question vanished, or turns out to be resting (e.g. the answer synced in from the phone after the plan was made)
+  if (!d.plan.ws || d.plan.ws.some(x=>{ const Q=planQ(x); return !Q||qRest(x.sid,Q.q); })){
+    const keep=(d.plan.ws||[]).filter(x=>{ const w=S.w[qk(x.sid,x.id)]; return w&&w.dt&&dayKey(new Date(w.dt))===dayKey(); });
+    d.plan.ws=pickQs(scores, d.plan.read, keep); d.plan.w=d.plan.ws[0]||null; d.t=Date.now(); DIRTY.add("_me"); save(); }
   const P=d.plan, it=planRead(P), W=planQ(P.w), WS=P.ws.map(planQ).filter(Boolean), T=S.timer;
   const ok=Object.fromEntries(CORE.map(c=>[c.k,c.done(d)])), done=CORE.filter(c=>ok[c.k]).length;
   const weakOf=(sid,file,sub)=>scores.find(x=>x.sid===sid&&x.u.file===file&&x.sub===sub);
