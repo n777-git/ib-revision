@@ -305,10 +305,13 @@ async function topicScores(sids=DB.subjects.map(s=>s.id)){
       for (const q of practiceItems(u)){ const r=S.q[qk(sid,q.id)];
         if (r && !r.last){ const x=get(q.s); x.qw++; x.score+=1.5*decay(r.t); } }
       for (const q of (u.written||[])){ const r=S.w[qk(sid,q.id)]; if (!r||!q.m) continue;
-        const lost=1-(r.last??r.best??0)/q.m; if (lost>0){ const x=get(q.s); x.wl++; x.score+=3*lost*decay(r.t);
+        // dropping a mark or two is normal: only a real miss (40%+ of the marks lost) counts against the topic
+        const lost=1-(r.last??r.best??0)/q.m; if (lost>=0.4){ const x=get(q.s); x.wl++; x.score+=3*lost*decay(r.t);
           if (r.miss&&q.ms) x.ms.push(...r.miss.map(i=>q.ms[i]).filter(Boolean)); } }
       const rl=Object.fromEntries(readList(u,sid).map(it=>[it.s,it]));
-      for (const [id,x] of Object.entries(T)){ if (x.score<=0.2) continue;
+      // weak only with enough evidence: 3+ separate signals (cards forgotten, quiz misses, exam questions missed) and a solid score;
+      // one bad card or one dropped mark is noise, not a weak topic
+      for (const [id,x] of Object.entries(T)){ if (x.a+x.h+x.qw+x.wl<3 || x.score<3) continue;
         const st=(u.subtopics||[]).find(t=>t.id===id), rd=rl[id];
         if (rd && rdVal(rd)===0){ x.unread=1; x.score+=.5; }
         out.push({s, sid, u, sub:id, title:st?st.title:u.name, rd, ...x}); }
