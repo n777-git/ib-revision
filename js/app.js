@@ -890,7 +890,13 @@ function deck(u, sid=S.subj){
   // flashcards use the hand-picked topic terms; the long glossary list only feeds them when a unit has no topic terms
   // English: quote cards only (the user found concept/theme term cards useless); terms still show on the notes pages
   const own=(u.subtopics||[]).some(s=>(s.terms||[]).length), terms=sid==="english"?[]:allTerms(u).filter(x=>(x.s||!own)&&!(u.nocard||[]).includes(x.t));   // nocard: obvious terms cut on 14 Dec
-  const cards=[...terms.map(x=>({id:"t:"+x.t,f:x.t,b:x.d,s:x.s})),...(u.cards||[]).map((c,i)=>({id:"c"+i,f:c[0],b:c[1],s:c[2]||""}))];
+  // u.deck (15 Dec): hand-cut exam-useful cards [front, back, subtopic, example/study line]; replaces term cards for that unit.
+  // Cut terms stay in the notes and glossary, so any can be added back to the deck later.
+  // English quote cards with a 4th element are fill-the-gap: those words are blanked on the front.
+  const gap=(q,w)=>q.replace(w, w.split(/\s+/).map(()=>"_____").join(" "));
+  const cards=u.deck ? u.deck.map(c=>({id:"d:"+c[0],f:c[0],b:c[1]+(c[3]?"\n\n"+c[3]:""),s:c[2]||""}))
+    : terms.map(x=>({id:"t:"+x.t,f:x.t,b:x.d,s:x.s}));
+  cards.push(...(u.cards||[]).map((c,i)=>({id:"c"+i, f:c[3]?c[0]+"\n\n"+gap(String(c[1]).split("\n\n")[0],c[3]):c[0], b:c[1], s:c[2]||""})));
   return cards.map(c=>({...c,key:qk(sid,u.file+"/"+c.id)}));
 }
 function flashcards(u){
