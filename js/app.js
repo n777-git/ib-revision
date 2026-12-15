@@ -266,7 +266,7 @@ const HABITS=[
   {k:"w",  t:"exam question", goal:1, auto:d=>d.w},
   {k:"min",t:"focus", goal:50, auto:d=>d.min, u:"min"},
   {k:"read",t:"textbook reading"},
-  {k:"anki",t:"anki", info:d=>d.ak?`${d.ak.r} done · ${d.ak.due} due`:"", done:d=>!!(d.ak&&d.ak.decks&&d.ak.decks.length&&d.ak.due===0)},
+  {k:"anki",t:"anki", info:d=>d.ak?`${d.ak.r} done · ${d.ak.due+(d.ak.nw||0)} left`:"", done:d=>akFinished(d)},
 ];
 function habitDone(h,d){ return h.auto ? (h.auto(d)||0)>=h.goal : (d.h||[]).includes(h.k) || !!(h.done&&h.done(d)); }
 function dayScore(d){ if (!d) return 0; if (d.plan) return CORE.filter(c=>c.done(d)).length/CORE.length; return HABITS.filter(h=>habitDone(h,d)).length/HABITS.length; }
@@ -327,7 +327,7 @@ const bindGo = el => el.querySelectorAll("[data-go]").forEach(b=>b.onclick=()=>g
 /* ---------- today: a ~45-min plan (anki ~15, read ~20, check ~10) + "got more time?" ----------
    The plan is picked once a day from the weak-topic scores and kept in day.plan, so it stays put all day. */
 const CORE=[
-  {k:"anki",  t:"anki", min:15, done:d=>(d.h||[]).includes("anki")||!!(d.ak&&d.ak.decks&&d.ak.decks.length&&d.ak.due===0)},
+  {k:"anki",  t:"anki", min:15, done:d=>(d.h||[]).includes("anki")||akFinished(d)},
   {k:"read",  t:"read", min:20, done:d=>(d.h||[]).includes("read")||(d.rd||0)>0},
   {k:"check", t:"exam questions", min:20, done:d=>d.wm!=null ? d.wm>=(d.wt||WT()) : (d.w||0)>0},   // old days without d.wm: one question was enough
 ];
@@ -481,7 +481,11 @@ async function todayPage(){
 const AK_URL="http://127.0.0.1:8765", AK_MODEL="IB Revision", AK_LS="ibRevision_anki";
 const akLinked=()=>localStorage.getItem(AK_LS)==="1";
 const akPhone=()=>matchMedia("(pointer:coarse)").matches && !akLinked();
-let akBusy=false, akLast=0;
+let akBusy=false, akLast=0, akSynced=0;
+// anki counts as done once today's reviews AND new cards are all finished (checked from Anki on the laptop)
+const akFinished=d=>!!(d.ak&&d.ak.decks&&d.ak.decks.length&&d.ak.due===0&&!(d.ak.nw>0));
+// while the site is open on the laptop, look at Anki every 5 min so the tick appears without a reload
+setInterval(()=>{ if (!document.hidden && akLinked() && !akPhone()) akRefresh(false); }, 300000);
 async function ak(action, params={}, ms=8000){
   const c=new AbortController(), tm=setTimeout(()=>c.abort(),ms);
   try{ const r=await fetch(AK_URL,{method:"POST",body:JSON.stringify({action,version:6,params}),signal:c.signal});
@@ -494,10 +498,11 @@ async function akRead(){
   const st=top.length?await ak("getDeckStats",{decks:top}):{};
   const decks=Object.values(st).map(x=>({n:x.name.replace(/^IB::/,""), full:x.name, due:(x.review_count||0)+(x.learn_count||0), nw:x.new_count||0}));
   // a deck with no reviews in 14 days counts as paused: shown, but left out of "due" and the habit
-  for (const x of decks) if (x.due) x.off=!(await ak("findCards",{query:`deck:"${x.full.replace(/"/g,'\\"')}" rated:14`})).length;
+  for (const x of decks) if (x.due||x.nw) x.off=!(await ak("findCards",{query:`deck:"${x.full.replace(/"/g,'\\"')}" rated:14`})).length;
   decks.sort((a,b)=>(a.off?1:0)-(b.off?1:0)||b.due-a.due||a.n.localeCompare(b.n));
   const r=top.length?(await ak("findCards",{query:`deck:IB rated:1`})).length:0;   // IB cards reviewed today
-  const d=dayRec(); d.ak={r, due:decks.filter(x=>!x.off).reduce((a,x)=>a+x.due,0), decks, t:Date.now()}; d.t=Date.now();
+  const on=decks.filter(x=>!x.off);   // "finished" = no reviews/learning AND none of today's new cards left
+  const d=dayRec(); d.ak={r, due:on.reduce((a,x)=>a+x.due,0), nw:on.reduce((a,x)=>a+x.nw,0), decks, t:Date.now()}; d.t=Date.now();
   try{ S.akw=await akWeak(); }catch(e){}
   DIRTY.add("_me"); save(); akLast=Date.now();
 }
@@ -529,7 +534,8 @@ function akPanel(){
 }
 async function akRefresh(loud){
   if (akBusy) return; akBusy=true;
-  if (loud){ try{ await ak("sync",{},60000); }catch(e){} }   // pull in reviews done on the phone
+  // pull in reviews done on the phone: always on a click, and quietly at most every 10 min
+  if (loud || Date.now()-akSynced>600000){ try{ await ak("sync",{},60000); akSynced=Date.now(); }catch(e){} }
   try{ await akRead(); localStorage.setItem(AK_LS,"1"); }catch(e){ akLast=Date.now(); if (loud) toast("anki isn't open"); akBusy=false; return; }
   akBusy=false; if ($("#anki")) todayPage();
 }
