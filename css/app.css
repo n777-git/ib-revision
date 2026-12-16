@@ -345,6 +345,7 @@ select.in{width:auto;min-width:70px}
 .seg{display:inline-flex;margin-top:10px;border:1px solid var(--line);border-radius:99px;overflow:hidden}
 .seg button{border:0;background:none;color:var(--mute);font-size:13px;padding:6px 12px;min-height:32px;text-transform:lowercase}
 .seg button+button{border-left:1px solid var(--line)}
+.rdn{display:block;margin-top:8px;width:100%;max-width:260px;padding:7px 10px;border-radius:9px;border:1px solid var(--line);background:var(--bg);color:var(--ink);font:inherit;font-size:13px}
 .seg button.on{background:var(--acc-soft);color:var(--ink);font-weight:650}
 .wrow em.ok{color:var(--ok)}
 .tasks{display:grid;gap:10px}

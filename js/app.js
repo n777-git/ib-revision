@@ -79,7 +79,7 @@ function mergeIn(sid, R){
     for (const [k,r] of Object.entries(R.day||{})){ const l=S.day[k]||{h:[]}; const m={...l};
     for (const f of ["q","fc","w","wm","wt","min","rd","t"]) if ((r[f]||0)>(l[f]||0)){ m[f]=r[f]; ch=true; }
     if (r.ak && (!l.ak || (r.ak.t||0)>(l.ak.t||0))){ m.ak=r.ak; ch=true; }
-    if (r.plan && (!l.plan || (r.plan.at||Infinity)<(l.plan.at||Infinity) || (r.plan.at===l.plan.at && r.plan.ws && !l.plan.ws))){ m.plan=r.plan; ch=true; }   // both devices keep the first plan made that day
+    if (r.plan && (!l.plan || (r.plan.at||Infinity)<(l.plan.at||Infinity) || (r.plan.at===l.plan.at && ((r.plan.ws && !l.plan.ws) || (r.plan.n||0)>(l.plan.n||0))))){ m.plan=r.plan; ch=true; }   // both devices keep the first plan made that day
     const h=[...new Set([...(l.h||[]),...(r.h||[])])]; if (h.length!==(l.h||[]).length) ch=true; m.h=h; S.day[k]=m; } return ch; }
   S.rs = S.rs || {}; const rs = Math.max(S.rs[sid]||0, R.rs||0); S.rs[sid] = rs; let changed = false;
   S.rd = S.rd || {};
@@ -360,7 +360,7 @@ function makePlan(scores){
   else { // nothing weak: next unread section, a different subject each day
     const sids=DB.subjects.map(s=>s.id).filter(id=>DB.subj[id]&&DB.subj[id].reading), n=Math.floor(Date.now()/864e5);
     for (let i=0;i<sids.length&&!p.read;i++){ const sid=sids[(n+i)%sids.length];
-      for (const u of DB.subj[sid].units){ const it=readList(u,sid).find(x=>rdVal(x)<1); if (it){ p.read={sid,file:u.file,id:it.id}; break; } } } }
+      for (const u of DB.subj[sid].units){ const it=readList(u,sid).find(x=>rdVal(x)<2); if (it){ p.read={sid,file:u.file,id:it.id}; break; } } } }
   p.ws=pickQs(scores, p.read); p.w=p.ws[0]||null;
   return p;
 }
@@ -392,9 +392,25 @@ function knowList(x){   // "you should know": cards you pressed Again/Hard on + 
   if (!x) return [];
   return [...new Set([...x.terms.map(t=>fmt(t)), ...x.ms.map(t=>fmt(t))])].slice(0,12);
 }
+/* repairs for two old bugs (fixed 16 Dec): ticking "read" on Today didn't mark the section read, and an AI mark
+   wasn't saved unless "Save" was pressed too. Past days are fixed from what was recorded; safe to run every time. */
+function fixOld(){
+  let ch=false;
+  for (const [k,d] of Object.entries(S.day||{})){ const p=d.plan; if (!p||!p.read||!(d.h||[]).includes("read")) continue;
+    const it=planRead(p); if (!it||rdVal(it)>=2) continue;
+    const o=S.rd[it.key]||{}; S.rd[it.key]={...o, v:2, t:Date.now(), log:[...(o.log||[]), [k,2]]}; DIRTY.add(it.sid); ch=true; }
+  for (const [key,r] of Object.entries(S.w)){ if (!r||!r.ai||r.n||r.ai.ans!==String(r.ans||"").trim()) continue;
+    const [sid,...rest]=key.split(":"), f=findQ(sid,rest.join(":")); if (!f) continue;
+    const q=f.q, got=q.bands ? (r.ai.mark|0) : Math.min((r.ai.awarded||[]).length, q.m);
+    const miss=q.ms&&got<q.m ? q.ms.map((_,i)=>i).filter(i=>!(r.ai.awarded||[]).includes(i)) : [];
+    const at=r.ai.at||r.t||Date.now(); S.w[key]={...r, t:Date.now(), dt:at, best:Math.max(r.best||0,got), last:got, n:1, miss};
+    const d=dayRec(dayKey(new Date(at))); d.w=(d.w||0)+1; d.wm=(d.wm||0)+q.m; d.t=Date.now();
+    DIRTY.add(sid); DIRTY.add("_me"); ch=true; }
+  if (ch) save(); return ch;
+}
 async function todayPage(){
   setSubjectTheme(""); $("#where").textContent="";
-  const scores=await topicScores();
+  let scores=await topicScores(); if (fixOld()) scores=await topicScores();
   const d=dayRec();
   if (!d.plan || (d.plan.read&&!planRead(d.plan)) || (d.plan.w&&!planQ(d.plan.w))){ d.plan=makePlan(scores); d.t=Date.now(); DIRTY.add("_me"); save(); }
   // re-pick if a question vanished, or turns out to be resting (e.g. the answer synced in from the phone after the plan was made)
@@ -413,13 +429,19 @@ async function todayPage(){
   const A=d.ak, akT=`<div class="task ${ok.anki?"ok":""}"><label class="th2">${box("anki")}<b>anki reviews</b><em>~15 min</em></label>
     <p class="small mute">${A?`${A.r} done today · ${A.due?A.due+" still due":"nothing due"}`:"do today's reviews in anki"}</p><div id="anki"></div></div>`;
   // read
-  const wk=it&&weakOf(it.sid,it.u.file,it.s), know=knowList(wk), rv=it?rdVal(it):0;
+  const wk=it&&weakOf(it.sid,it.u.file,it.s), know=knowList(wk), rv=it?rdVal(it):0, rr=it&&S.rd[it.key], nxt=it&&rv>=2&&nextRead(it);
+  const rdName=x=>`${x.s&&!/\.0$/.test(x.s)?esc(x.s)+" ":""}${esc(x.t)}`;
+  const doneRd=(P.done||[]).map(r=>planRead({read:r})).filter(Boolean);
   const rdT=`<div class="task ${ok.read?"ok":""}"><label class="th2">${box("read")}<b>read</b><em>~20 min</em></label>
-    ${it?`<p class="tt">${dot(it.sid)}<a href="#/${it.sid}/u/${it.u.file}/reading">${it.s&&!/\.0$/.test(it.s)?esc(it.s)+" ":""}${esc(it.t)}</a></p>
+    ${doneRd.length?`<p class="small mute" style="margin:0 0 6px">read today: ${doneRd.map(rdName).join(" · ")}</p>`:""}
+    ${it?`<p class="tt">${dot(it.sid)}<a href="#/${it.sid}/u/${it.u.file}/reading">${rdName(it)}</a></p>
       ${rdSource(it)?`<p class="small" style="margin:4px 0 0">${rdSource(it)}</p>`:""}${it.kg?`<div class="kgs">${rdKognity(it)}</div>`:""}
+      ${rr&&rr.v?`<p class="small mute" style="margin:6px 0 0">${rdWhen(rr)}</p>`:""}
       ${wk?`<p class="small mute" style="margin:6px 0 0">why: ${esc(weakWhy(wk))}</p>`:""}
       ${know.length?`<div class="know"><p class="lab">you should know</p><ul>${know.map(t=>`<li>${t}</li>`).join("")}</ul></div>`:""}
-      <div class="seg">${[1,2].map(n=>`<button data-rv="${n}" class="${rv===n?"on":""}">${RD_LABELS[n]}</button>`).join("")}</div>`
+      <div class="seg">${[1,2].map(n=>`<button data-rv="${n}" class="${rv===n?"on":""}">${RD_LABELS[n]}</button>`).join("")}</div>
+      ${rv===1?`<input class="rdn" data-rn="${esc(it.key)}" placeholder="got up to… (e.g. p. 14)" value="${esc(rr&&rr.n||"")}">`:""}
+      ${nxt?`<button class="btn sm" style="margin-top:8px" data-rnext="1">read the next one: ${rdName(nxt)} →</button>`:""}`
      :`<p class="small mute">everything's read: re-read a weak topic or open any Textbook page</p>`}</div>`;
   // check
   const today=dayKey(), wm=d.wm||0;
@@ -468,8 +490,13 @@ async function todayPage(){
   </div>
   <p class="foot">${window.claude?"":`<button id="syncb"><span id="syncst">${ghLabel()}</span></button> · `}<button id="bkp">backup</button></p>`;
   app.querySelectorAll("[data-s]").forEach(b=>b.onclick=()=>go(b.dataset.s==="today"?"#/today":"#/"+b.dataset.s));
-  app.querySelectorAll("[data-h]").forEach(b=>b.onchange=()=>{ const r=dayRec(); r.h=r.h||[]; if(b.checked){ if(!r.h.includes(b.dataset.h)) r.h.push(b.dataset.h);} else r.h=r.h.filter(x=>x!==b.dataset.h); r.t=Date.now(); DIRTY.add("_me"); save(); todayPage(); });
-  app.querySelectorAll("[data-rv]").forEach(b=>b.onclick=()=>{ const v=+b.dataset.rv; if (rdVal(it)<v) bump("rd"); S.rd[it.key]={v,t:Date.now()}; save(); const y=scrollY; todayPage().then(()=>scrollTo(0,y)); });
+  app.querySelectorAll("[data-h]").forEach(b=>b.onchange=()=>{ const r=dayRec(); r.h=r.h||[]; if(b.checked){ if(!r.h.includes(b.dataset.h)) r.h.push(b.dataset.h);} else r.h=r.h.filter(x=>x!==b.dataset.h);
+    if (b.checked && b.dataset.h==="read" && it && rdVal(it)<2) rdSet(it,2);   // ticking "read" marks the section read, so it isn't planned again
+    r.t=Date.now(); DIRTY.add("_me"); save(); todayPage(); });
+  app.querySelectorAll("[data-rv]").forEach(b=>b.onclick=()=>{ rdSet(it,+b.dataset.rv); const y=scrollY; todayPage().then(()=>scrollTo(0,y)); });
+  app.querySelectorAll("[data-rn]").forEach(b=>b.onchange=()=>rdNote(b.dataset.rn, b.value));
+  { const b=app.querySelector("[data-rnext]"); if (b) b.onclick=()=>{ const n=nextRead(it); if (!n) return;
+      P.done=[...(P.done||[]), P.read]; P.read={sid:n.sid,file:n.u.file,id:n.id}; P.n=(P.n||0)+1; d.t=Date.now(); DIRTY.add("_me"); save(); todayPage(); }; }
   bindGo(app);
   const gb=app.querySelector("[data-gen]"); if (gb) gb.onclick=async()=>{ gb.querySelector("em").textContent="writing…"; gb.disabled=true;
     try { const q=await genQ(gx); go(`#/${gx.sid}/u/${gx.u.file}/written/${encodeURIComponent(q.id)}`); } catch(e){ toast(e.message||String(e)); gb.disabled=false; gb.querySelector("em").textContent="try again"; } };
@@ -866,6 +893,25 @@ function readList(u, sid=S.subj){
   return (R.units[u.file]||[]).map(x=>({...x, id:x.id||x.s, key:qk(sid,"rd:"+u.file+"/"+(x.id||x.s)), sid, u}));
 }
 const rdVal = it => { const r=S.rd[it.key]; return r?r.v:0; };
+// every change is logged with its day (S.rd[key].log = [[day, v], ...]) so each section shows when it was read
+function rdSet(it, v){
+  const o=S.rd[it.key]||{}, day=dayKey();
+  if (v && (o.v||0)<v) bump("rd");   // counts toward today's reading task
+  const log=(o.log||[]).filter(x=>x[0]!==day); if (v) log.push([day,v]);
+  S.rd[it.key]={...o, v, t:Date.now(), log}; DIRTY.add(it.sid); save();
+}
+function rdNote(key, n){ const o=S.rd[key]; if (!o) return; S.rd[key]={...o, n:n.trim(), t:Date.now()}; DIRTY.add(key.split(":")[0]); save(); }
+const rdDay = k => new Date(k+"T12:00").toLocaleDateString("en-GB",{day:"numeric",month:"short"}).toLowerCase();
+function rdWhen(r){   // "read 14 dec · partly 12 dec · got up to p. 14"
+  const log=(r.log&&r.log.length?r.log:[[dayKey(new Date(r.t||Date.now())), r.v]]).slice().reverse();
+  return log.map(([d,v])=>`${RD_LABELS[v]} ${rdDay(d)}`).join(" · ")+(r.n&&r.v===1?` · got up to ${esc(r.n)}`:"");
+}
+// the next section to read after this one: on through the same subject's units, skipping ones already read
+function nextRead(it){
+  const sub=DB.subj[it.sid]; if (!sub) return null;
+  const all=sub.units.flatMap(u=>readList(u,it.sid)), i=all.findIndex(x=>x.key===it.key);
+  return [...all.slice(i+1), ...all.slice(0,Math.max(0,i))].find(x=>rdVal(x)<2)||null;
+}
 function rdSource(it){   // the book line for one reading item
   const R=DB.subj[it.sid].reading, out=[];
   if (it.pp) out.push(`${esc(R.book.split(" (")[0])} ${it.est?"about ":""}pp. ${esc(it.pp.replace("-","–"))}`);
@@ -890,12 +936,12 @@ function readingPage(u){
         ${rdSource(x)?`<p class="small" style="margin:6px 0 0">${rdSource(x)}</p>`:""}
         ${x.kg?`<div class="kgs">${rdKognity(x)}</div>`:""}
         <div class="seg">${RD_LABELS.map((l,n)=>`<button data-i="${i}" data-v="${n}" class="${v===n?"on":""}">${l}</button>`).join("")}</div>
+        ${v===1?`<input class="rdn" data-rn="${esc(x.key)}" placeholder="got up to… (e.g. p. 14)" value="${esc(S.rd[x.key].n||"")}">`:""}
+        ${v?`<p class="small mute" style="margin:6px 0 0">${rdWhen(S.rd[x.key])}</p>`:""}
        </section>`; }).join("")}</div>`;
     $("#bk").onclick=()=>go(base);
-    app.querySelectorAll(".seg [data-v]").forEach(b=>b.onclick=()=>{ const it=list[+b.dataset.i], v=+b.dataset.v;
-      if (v && rdVal(it)<v) bump("rd");   // counts toward today's reading task
-      S.rd[it.key]={v,t:Date.now()};
-      save(); const y=scrollY; draw(); scrollTo(0,y); });
+    app.querySelectorAll(".seg [data-v]").forEach(b=>b.onclick=()=>{ rdSet(list[+b.dataset.i], +b.dataset.v); const y=scrollY; draw(); scrollTo(0,y); });
+    app.querySelectorAll("[data-rn]").forEach(b=>b.onchange=()=>rdNote(b.dataset.rn, b.value));
   };
   draw(); scrollTo(0,0);
 }
@@ -1121,11 +1167,12 @@ function writtenQ(q, list, label, back){
   $("#ai").onclick=()=>{ if(q.lk) return msLockBox(); if(!ta.value.trim()) return toast("write an answer first");
     if (!aiKey()) return aiBox(()=>$("#ai").click()); show(); runAI(); };
   let api=null;   // set by msMark / bandMark: how to apply an AI result to the boxes
+  let resave=()=>{}, saved=null;   // resave(auto) saves the current ticks; saved = this page's attempt, so saving again corrects it instead of counting twice
   async function runAI(){
     const ans=ta.value.trim(), old=S.w[key]&&S.w[key].ai;
-    if (old && old.ans===ans) return api(old);
+    if (old && old.ans===ans){ api(old); return resave(true); }
     const st=$("#aist"); if (st) st.innerHTML=`<p class="hint">marking…</p>`;
-    try { const r=await aiMark(q, ans); S.w[key]={...(S.w[key]||{best:0}), ai:r}; save(); api(r); }
+    try { const r=await aiMark(q, ans); S.w[key]={...(S.w[key]||{best:0}), ai:r}; save(); api(r); resave(true); }   // the AI's mark is saved straight away
     catch(e){ if (st) st.innerHTML=`<p class="hint" style="color:var(--bad)">${esc(e.message||String(e))}</p>`; }
   }
   const aiOut=(r,head)=>`<div class="aifb"><p class="lab">AI examiner · ${head}</p><p>${esc(r.feedback||"")}</p>
@@ -1148,6 +1195,7 @@ function writtenQ(q, list, label, back){
       choose(r.band, mk);
       $("#aist").innerHTML=aiOut(r, `band ${esc(b.r)} · ${mk}/${q.m}`)+((r.notes||[]).length?`<ul class="ainotes">${r.notes.map(n=>`<li>${esc(n)}</li>`).join("")}</ul>`:""); };
     btn.onclick=()=>{ if(pick) finish(got, []); };
+    resave=auto=>{ if(pick) finish(got, [], auto); };
   }
   function msMark(){
     const ticks=new Set();
@@ -1167,19 +1215,24 @@ function writtenQ(q, list, label, back){
       app.querySelectorAll(".msi").forEach(b=>{ const n=(r.notes||[])[+b.dataset.i]; b.querySelector(".why").textContent=n||""; });
       upd(); aib.remove();
       $("#aist").innerHTML=aiOut(r, `${Math.min(r.awarded.length,q.m)}/${q.m}`); };
-    btn.onclick=()=>{
+    resave=auto=>{
       const got=Math.min(ticks.size,q.m);
-      finish(got, got<q.m ? q.ms.map((_,i)=>i).filter(i=>!ticks.has(i)) : []);   // markscheme points not made, for "you should know"
+      finish(got, got<q.m ? q.ms.map((_,i)=>i).filter(i=>!ticks.has(i)) : [], auto);   // markscheme points not made, for "you should know"
     };
+    btn.onclick=()=>resave(false);
+    app.querySelectorAll(".msi").forEach(b=>b.addEventListener("click",()=>{ const u=$("#upd"); if (u) u.textContent=`update to ${Math.min(ticks.size,q.m)}/${q.m}`; }));
   }
-  function finish(got, miss){
+  function finish(got, miss, auto){
     const r=S.w[key]||{best:0};
-    S.w[key]={...r,t:Date.now(),dt:Date.now(),ans:ta.value,best:Math.max(r.best||0,got),last:got,n:(r.n||0)+1,miss}; save(); bump("w"); bump("wm", q.m);
-    app.querySelectorAll(".msi").forEach(b=>b.disabled=true);
+    if (saved){ S.w[key]={...r,t:Date.now(),ans:ta.value,best:Math.max(saved.best,got),last:got,miss}; save(); }   // correcting this page's attempt
+    else { saved={best:r.best||0};
+      S.w[key]={...r,t:Date.now(),dt:Date.now(),ans:ta.value,best:Math.max(r.best||0,got),last:got,n:(r.n||0)+1,miss}; save(); bump("w"); bump("wm", q.m); }
+    if (!auto) app.querySelectorAll(".msi").forEach(b=>b.disabled=true);
     const nx=suggestNext(list, q), d=dayRec(), left=WT()-(d.wm||0), ws=(d.plan&&d.plan.ws||[]).map(planQ).filter(Boolean);
     const plan=ws.find(Q=>{ const x=S.w[qk(Q.sid,Q.id)]; return !(x&&x.dt&&dayKey(new Date(x.dt))===dayKey()); });
-    $(".actions").innerHTML=`<span class="hint">Saved: ${got}/${q.m} · ${left>0?`${left} marks left today`:`today's ${WT()} marks done`}</span><span class="row"><button class="btn ghost" id="bl">all questions</button>${plan&&left>0?`<button class="btn" id="tq">next today →</button>`:nx?`<button class="btn" id="nq">next →</button>`:""}</span>`;
+    $(".actions").innerHTML=`<span class="hint">Saved${auto?" automatically":""}: ${got}/${q.m} · ${left>0?`${left} marks left today`:`today's ${WT()} marks done`}${auto?" · change the ticks if the AI got it wrong":""}</span><span class="row">${auto?`<button class="btn ghost" id="upd">update score</button>`:""}<button class="btn ghost" id="bl">all questions</button>${plan&&left>0?`<button class="btn" id="tq">next today →</button>`:nx?`<button class="btn" id="nq">next →</button>`:""}</span>`;
     $("#bl").onclick=()=>go(listHash);
+    const ub=$("#upd"); if (ub) ub.onclick=()=>resave(false);
     const tq=$("#tq"); if (tq) tq.onclick=()=>go(`#/${plan.sid}/u/${plan.file}/written/${encodeURIComponent(plan.id)}`);
     const nq=$("#nq"); if (nq) nq.onclick=()=>go(listHash+"/"+encodeURIComponent(nx.id));
   }
