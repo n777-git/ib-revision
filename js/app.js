@@ -1061,6 +1061,7 @@ async function aiMark(q, ans){
   const scheme=bands ? q.bands.map((b,i)=>`${i}. [${b.r} marks] ${b.d.map(plain).join(" / ")}`).join("\n")
                      : q.ms.map((x,i)=>`${i}. ${plain(x)}`).join("\n");
   const ctx=q.ctx?plain(q.ctx).slice(0,5000):"";
+  const psy=S.subj==="psychology";   // psychology: also point out vague everyday words that have a precise psychology term
   const ask = bands
     ? `Return: band = the number of the band this answer reaches; mark = the mark inside that band's range you would give; notes = up to 3 short sentences, each naming one concrete thing that would lift it to the next band; feedback = one or two sentences on the single most useful fix.`
     : `Return: awarded = the numbers of the markscheme points this answer clearly makes; notes = for each markscheme point in order, one short sentence: quote the few words that earned it, or say what was missing; feedback = one or two sentences on the single most useful fix (a missed demand of the command term, a point too vague to credit, or far more words than the marks need).`;
@@ -1076,10 +1077,11 @@ ${ans}
 
 ${ask}
 upgrade = the student's own answer, rewritten to full marks with as few changes as possible: keep their wording wherever it already earns credit, and only add or fix what the markscheme needs (plain text, same paragraphs).${bands?" For a long essay, keep it to the paragraphs that need changing, joined by \"…\".":""}
-${wantModel?`model = a full-mark answer to this question, written the way a strong IB student would write it in exam conditions (about ${q.m*30} words, plain text, paragraphs separated by blank lines).`:`model = an empty string.`}`;
+${psy?`words = up to 6 places where you used a vague or everyday word or phrase where an IB psychology examiner expects a precise term (e.g. "brain chemical" → "neurotransmitter", "copying" → "observational learning / modelling", "the people in the study" → "participants", "proves" → "suggests / supports"): from = your exact words, to = the precise term or phrase, why = a few words on why it's better. Only real improvements; an empty list if your wording is already precise.\n`:""}${wantModel?`model = a full-mark answer to this question, written the way a strong IB student would write it in exam conditions (about ${q.m*30} words, plain text, paragraphs separated by blank lines).`:`model = an empty string.`}`;
   const props = bands
     ? {band:{type:"integer"}, mark:{type:"integer"}, notes:{type:"array",items:{type:"string"}}, feedback:{type:"string"}, upgrade:{type:"string"}, model:{type:"string"}}
     : {awarded:{type:"array",items:{type:"integer"}}, notes:{type:"array",items:{type:"string"}}, feedback:{type:"string"}, upgrade:{type:"string"}, model:{type:"string"}};
+  if (psy) props.words={type:"array",items:{type:"object",properties:{from:{type:"string"},to:{type:"string"},why:{type:"string"}},required:["from","to","why"],additionalProperties:false}};
   const o=await aiCall(EXAMINER, user, props, 6000);
   if (bands) o.band=Math.max(0,Math.min(q.bands.length-1,o.band|0));
   else o.awarded=[...new Set((o.awarded||[]).filter(i=>Number.isInteger(i)&&i>=0&&i<q.ms.length))];
@@ -1177,6 +1179,7 @@ function writtenQ(q, list, label, back){
     catch(e){ if (st) st.innerHTML=`<p class="hint" style="color:var(--bad)">${esc(e.message||String(e))}</p>`; }
   }
   const aiOut=(r,head)=>`<div class="aifb"><p class="lab">AI examiner · ${head}</p><p>${esc(r.feedback||"")}</p>
+    ${(r.words||[]).length?`<div class="words"><p class="lab">More precise wording</p><ul>${r.words.map(w=>`<li><s>${esc(w.from)}</s> → <b>${esc(w.to)}</b>${w.why?` <span class="mute">· ${esc(w.why)}</span>`:""}</li>`).join("")}</ul></div>`:""}
     ${r.upgrade?`<details style="margin-top:6px" open><summary class="lab" style="cursor:pointer">Your answer, upgraded (added words highlighted)</summary><p class="upg">${wordDiff(r.ans||"", r.upgrade)}</p></details>`:""}
     ${r.model?`<details style="margin-top:6px"><summary class="lab" style="cursor:pointer">Model answer (written by AI, not official)</summary><p style="white-space:pre-line;margin-top:6px">${esc(r.model)}</p></details>`:""}
     <p class="hint">Disagree? Change the ticks before you save.</p></div>`;
