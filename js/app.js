@@ -375,7 +375,8 @@ function pickQs(scores, rd, keep=[]){
   for (let k=1;k<=3&&tot<WT()-1;k++){ const dd=new Date(); dd.setDate(dd.getDate()-k); dd.setHours(0,0,0,0);
     const pd=S.day&&S.day[dayKey(dd)];
     for (const x of (pd&&pd.plan&&pd.plan.ws)||[]){ const r=S.w[qk(x.sid,x.id)];
-      if (!(r&&r.dt&&r.dt>=dd.getTime())) add({sid:x.sid,file:x.file,id:x.id,c:1}); } }
+      const Q=planQ(x);   // left over = not answered since that day, and not resting from an earlier answer either
+      if (!(r&&r.dt&&r.dt>=dd.getTime()) && !(Q&&qRest(x.sid,Q.q))) add({sid:x.sid,file:x.file,id:x.id,c:1}); } }
   for (let i=0;i<scores.length&&tot<WT()-1;i++) add(pickQ(scores.slice(i,i+1), null, used));
   for (let n=0;n<3&&tot<WT()-1;n++) if (!add(pickQ([], rd, used))) break;
   const sids=DB.subjects.map(s=>s.id).filter(id=>DB.subj[id]), day=Math.floor(Date.now()/864e5);
@@ -399,7 +400,7 @@ function fixOld(){
   for (const [k,d] of Object.entries(S.day||{})){ const p=d.plan; if (!p||!p.read||!(d.h||[]).includes("read")) continue;
     const it=planRead(p); if (!it||rdVal(it)>=2) continue;
     const o=S.rd[it.key]||{}; S.rd[it.key]={...o, v:2, t:Date.now(), log:[...(o.log||[]), [k,2]]}; DIRTY.add(it.sid); ch=true; }
-  for (const [key,r] of Object.entries(S.w)){ if (!r||!r.ai||r.n||r.ai.ans!==String(r.ans||"").trim()) continue;
+  for (const [key,r] of Object.entries(S.w)){ if (!r||!r.ai||r.n||!r.ai.at) continue;   // AI-marked but never saved: the AI's mark counts as the attempt
     const [sid,...rest]=key.split(":"), f=findQ(sid,rest.join(":")); if (!f) continue;
     const q=f.q, got=q.bands ? (r.ai.mark|0) : Math.min((r.ai.awarded||[]).length, q.m);
     const miss=q.ms&&got<q.m ? q.ms.map((_,i)=>i).filter(i=>!(r.ai.awarded||[]).includes(i)) : [];
