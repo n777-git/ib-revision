@@ -382,7 +382,6 @@ select.in{width:auto;min-width:70px}
 .msi .why:empty{display:none}
 /* today: progress panel across the top */
 .hero{display:grid;gap:16px 26px;align-items:center;padding:16px 20px;margin-bottom:22px}
-@media(min-width:760px){.hero{grid-template-columns:auto 1fr auto}}
 .hero .dial{width:104px;height:104px}
 .hero .pbars{min-width:0}
 .hstreak{display:grid;gap:8px;justify-items:start}
@@ -414,7 +413,7 @@ select.in{width:auto;min-width:70px}
 /* upgraded answer */
 .upg{white-space:pre-line;margin-top:6px;line-height:1.55}
 .upg mark{background:rgba(79,213,194,.18);color:#7fe6d6;border-radius:3px;padding:0 2px}
-@media(min-width:760px){.tgrid{grid-template-columns:minmax(0,1.15fr) minmax(0,1fr)}}
+@media(min-width:760px){.tgrid{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}}
 .tgrid>section{min-width:0}
 .tasks{grid-template-columns:minmax(0,1fr)}.tasks>*,.eqs>*{min-width:0}
 /* ===== accuracy, goals, term search (19 Dec) ===== */
@@ -434,11 +433,7 @@ select.in{width:auto;min-width:70px}
 .acch .bar{fill:#3a3a36}.acch .bar.est{fill:none;stroke:#3a3a36}
 .acch .tg{stroke:#4fd5c2;stroke-dasharray:4 4;stroke-width:1.2}
 .acch .tgt{fill:#4fd5c2}
-.acch.mini{max-width:230px;margin-left:auto}
-.accrow{display:flex;align-items:flex-end;justify-content:space-between;gap:14px;margin-bottom:10px}
-.accbig{font-size:26px;font-weight:700;letter-spacing:-.02em}
 .goal{padding:10px 0;border-top:1px solid var(--line)}
-.accrow+.goal{margin-top:2px}
 .gh{display:flex;justify-content:space-between;gap:10px;font-size:14px}
 .gh span{color:var(--ink2);font-size:12px;white-space:nowrap}
 .gbar{height:6px;border-radius:6px;background:var(--line);margin:7px 0 5px}
@@ -450,9 +445,8 @@ select.in{width:auto;min-width:70px}
 .gform label{display:grid;gap:4px;font-size:12.5px;color:var(--mute);text-transform:lowercase}
 .gform .in{padding:9px 11px;border-radius:9px;border:1px solid var(--ring);background:var(--bg);color:var(--ink);font-size:15px;width:100%}
 .modal .card{max-height:92vh;overflow:auto}
-.hit{background:var(--surface);border:1px solid var(--ring);border-radius:var(--r);box-shadow:inset 0 1px 0 var(--lift),var(--halo);padding:13px 15px;margin-top:12px}
+.thit{background:var(--surface);border:1px solid var(--ring);border-radius:var(--r);box-shadow:inset 0 1px 0 var(--lift),var(--halo);padding:13px 15px;margin-top:12px}
 .hh{display:flex;align-items:center;gap:8px;font-size:16px}
-.hh .sd,.sd{width:8px;height:8px;border-radius:2px;display:inline-block;flex:none}
 .hd{margin:6px 0 4px;color:var(--ink2);font-size:14.5px}
 .hw{margin:0 0 9px}
 .tch:empty{display:none}
@@ -460,4 +454,30 @@ select.in{width:auto;min-width:70px}
 .chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
 .chip{border:1px solid var(--line);background:var(--sunk);color:var(--ink2);border-radius:99px;padding:3px 11px;font-size:13px;text-transform:lowercase}
 .chip:hover{border-color:#e89e50;color:var(--ink)}
-.accrow .lab{white-space:nowrap}
+/* today's top panel: progress left, accuracy + streak right (same two columns as the page below), goals underneath */
+.hl{display:flex;align-items:center;gap:22px;min-width:0}
+.hr{display:grid;gap:14px;min-width:0}
+.hero .hstreak{justify-items:stretch}
+.hero .dots{display:grid;grid-template-columns:repeat(30,minmax(0,1fr));gap:3px}
+.hero .dots .d{width:auto;height:auto;aspect-ratio:1}
+.hacc{display:flex;align-items:center;gap:16px;color:inherit;text-decoration:none;min-width:0}
+.hnum{flex:none;display:grid}
+.hnum b{font-size:26px;font-weight:700;letter-spacing:-.03em;line-height:1.1;font-variant-numeric:tabular-nums}
+.hnum span{font-size:12px;color:var(--mute);white-space:nowrap}
+.hspark{flex:1;min-width:0;height:40px}
+.acch.mini{width:100%;height:100%}.acch.mini .ln{vector-effect:non-scaling-stroke}
+.hacc em{font-style:normal;color:var(--mute)}.hacc:hover em{color:#e89e50}
+.hgoals{grid-column:1/-1;display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px 24px;border-top:1px solid var(--line);padding-top:13px}
+.hgoals.none{display:flex;gap:6px;font-size:13px;color:var(--mute)}
+.hgoal{display:block;background:none;border:0;padding:0;text-align:left;min-width:0}
+.hgoal .gbar{display:block}.hgoal .gs{font-size:12px;color:var(--mute)}
+.hgoal.hit .gbar i{background:var(--ok);box-shadow:0 0 8px rgba(79,213,194,.55)}
+.hgoal.late .gbar i{background:var(--bad);box-shadow:0 0 8px rgba(239,122,108,.5)}
+.hneed{grid-column:1/-1;margin:0;font-size:13px;color:var(--mute)}
+@media(min-width:760px){.hero{grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px 30px}
+  .tgrid.even{align-items:stretch}.tgrid.even>section{display:flex;flex-direction:column}
+  .tgrid.even .tasks,.tgrid.even #coach{flex:1}}
+/* weekly check: each habit opens on tap */
+details.cpat{display:block}
+.cpat summary{cursor:pointer;font-size:13px;font-weight:700;color:#e89e50;text-transform:lowercase}
+.cpat span{display:block;margin-top:3px}

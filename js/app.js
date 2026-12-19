@@ -493,9 +493,10 @@ async function todayPage(){
 
   app.innerHTML=`${subjectSwitcher(true)}
   <header class="th"><h1>today</h1><span class="date">${new Date().toLocaleDateString("en-GB",{weekday:"short",day:"numeric",month:"short"}).toLowerCase()}</span></header>
-  <div class="panel hero">${dial(Math.round(prog.all*100),100,"% today")}
-   <div class="pbars">${prog.rows.map(r=>`<div class="pbar ${r.f>=1?"hit":""}"><span>${r.t}</span><i><b style="width:${Math.round(r.f*100)}%"></b></i><em>${r.v}</em></div>`).join("")}</div>
-   <div class="hstreak"><span class="dots">${days}</span><p><b class="${st?"on":""}">${st?st+"-day streak":"no streak"}</b> · ${wk7} marks this week</p></div>
+  <div class="panel hero"><div class="hl">${dial(Math.round(prog.all*100),100,"% today")}
+   <div class="pbars">${prog.rows.map(r=>`<div class="pbar ${r.f>=1?"hit":""}"><span>${r.t}</span><i><b style="width:${Math.round(r.f*100)}%"></b></i><em>${r.v}</em></div>`).join("")}</div></div>
+   <div class="hr">${accMini()}<div class="hstreak"><span class="dots">${days}</span><p><b class="${st?"on":""}">${st?st+"-day streak":"no streak"}</b> · ${wk7} marks this week</p></div></div>
+   ${goalStrip()}
   </div>
   <div class="tgrid">
    <section><h2>today's plan <span>about ${15+checkMin()+20} min · ${done}/${CORE.length}</span></h2>
@@ -504,7 +505,6 @@ async function todayPage(){
    <section>
     <h2>weakest right now</h2><div class="panel" id="weak">${scores.length?weakRows(scores.slice(0,5)):`<span class="mute small">nothing weak yet: do some anki, quizzes or exam questions</span>`}</div>
     <h2 style="margin-top:18px">weekly check</h2><div class="panel coach" id="coach">${coachHtml()}</div>
-    <h2 style="margin-top:18px">goals <span><a class="linkb" href="#/stats">accuracy trend →</a></span></h2><div class="panel goals" id="goalbox">${goalsPanel()}</div>
     ${extra?`<h2 style="margin-top:18px">got more time?</h2><div class="panel" id="more">${extra}</div>`:""}
    </section>
   </div>
@@ -520,9 +520,9 @@ async function todayPage(){
   bindGo(app);
   const gb=app.querySelector("[data-gen]"); if (gb) gb.onclick=async()=>{ gb.querySelector("em").textContent="writing…"; gb.disabled=true;
     try { const q=await genQ(gx); go(`#/${gx.sid}/u/${gx.u.file}/written/${encodeURIComponent(q.id)}`); } catch(e){ toast(e.message||String(e)); gb.disabled=false; gb.querySelector("em").textContent="try again"; } };
-  const coachUp=()=>{ const el=$("#coach"); if (el){ el.innerHTML=coachHtml(); const b=$("#crun"); if (b) b.onclick=async()=>{ b.textContent="checking…"; await coachRun(true); coachUp(); }; } };
+  const coachUp=()=>{ const el=$("#coach"); if (el){ el.innerHTML=coachHtml(); const b=$("#crun"); if (b) b.onclick=async()=>{ b.textContent="checking…"; await coachRun(true); coachUp(); }; evenCols(); } };
   coachUp();
-  if (aiKey() && (!S.coach || Date.now()-S.coach.t>6.5*864e5) && coachItems().length>=3) coachRun().then(ok=>{ if (ok) coachUp(); });
+  if (aiKey() && (!S.coach || S.coach.v!==2 || Date.now()-S.coach.t>6.5*864e5) && coachItems().length>=3) coachRun().then(ok=>{ if (ok) coachUp(); });
   const applyWT=nv=>{
     const v=Math.max(5,Math.min(100,nv)); S.wt={v,t:Date.now()}; const r=dayRec(); r.wt=v;
     const keep=(r.plan.ws||[]).filter(x=>{ const w=S.w[qk(x.sid,x.id)]; return w&&w.dt&&dayKey(new Date(w.dt))===dayKey(); });
@@ -1131,19 +1131,19 @@ async function coachRun(force){
 ${items.map((x,i)=>`#${i+1} ${(DB.subjects.find(s=>s.id===x.sid)||{}).name||x.sid} · ${x.q.m} marks · got ${x.r.last??x.r.best}/${x.q.m}
 Question: ${plain(x.q.q).slice(0,300)}
 Missed: ${(x.r.miss||[]).map(i=>plain((x.q.ms||[])[i]||"")).filter(Boolean).join(" | ")||"(nothing listed)"}
-Answer: ${String(x.r.ans).slice(0,700)}`).join("\n\n")}
+Answer: ${String(x.r.ans).slice(0,3000)}${String(x.r.ans).length>3000?" [rest left out by the app, not by the student]":""}`).join("\n\n")}
 
-${goalsText()?`Their goals: ${goalsText()}. Mention a goal only if a habit directly affects it.\n\n`:""}Find the habits that cost them marks across several answers (not one-off content gaps). Return: patterns = up to 3 items, each h = a short name for the habit (max 6 words) and d = one or two sentences saying what they do and exactly what to do instead; focus = one sentence: the single thing to work on this week.`;
+${goalsText()?`Their goals: ${goalsText()}. Mention a goal only if a habit directly affects it.\n\n`:""}Find the habits that cost them marks across several answers (not one-off content gaps). Return: patterns = 0 to 3 items, only habits that really lost marks in at least two answers (an empty list is right if there are none; never pad it, and never comment on the data itself), each h = a short name for the habit (max 6 words) and d = one or two sentences saying what they do and exactly what to do instead; focus = one sentence: the single thing to work on this week. Never refer to answers by number: the student can't see the numbers, so name the topic instead.`;
   try { const o=await aiCall("You are an experienced IB examiner coaching one student. Be specific and blunt, speak to them as \"you\", no praise padding.", user,
       {patterns:{type:"array",items:{type:"object",properties:{h:{type:"string"},d:{type:"string"}},required:["h","d"],additionalProperties:false}}, focus:{type:"string"}}, 3000);
-    S.coach={t:Date.now(), n:items.length, p:(o.patterns||[]).slice(0,3), f:o.focus||""}; DIRTY.add("_me"); save(); return true; }
+    S.coach={v:2, t:Date.now(), n:items.length, p:(o.patterns||[]).slice(0,3), f:o.focus||""}; DIRTY.add("_me"); save(); return true; }
   catch(e){ toast("weekly check: "+(e.message||e)); return false; }
   finally { coachBusy=false; }
 }
 function coachHtml(){
   const C=S.coach, n=coachItems().length;
   if (!C) return `<span class="mute small">${n<3?`after ${3-n} more marked answer${3-n===1?"":"s"} this shows what keeps costing you marks`:aiKey()?"checking your answers…":"needs AI marking turned on (paste your key on any question)"}</span>`;
-  return `${C.f?`<p class="cfocus">${esc(C.f)}</p>`:""}${C.p.map(x=>`<div class="cpat"><b>${esc(x.h)}</b><span>${esc(x.d)}</span></div>`).join("")}
+  return `${C.f?`<p class="cfocus">${esc(C.f)}</p>`:""}${C.p.map(x=>`<details class="cpat"><summary>${esc(x.h)}</summary><span>${esc(x.d)}</span></details>`).join("")}
     <p class="small mute" style="margin:8px 0 0">from ${C.n} answers · ${ago(C.t)}${aiKey()&&n>=3?` · <button class="linkb" id="crun">check again</button>`:""}</p>`;
 }
 
@@ -1411,7 +1411,7 @@ function accChart(by,kind,start,n,o={}){
   { const g=pts.filter(p=>p[2]>=3); if (g.length>1) pts=g; }   // thin weeks (1-2 answers) make the average jump about: leave them out when there is enough else
   const path=pts.length>1?`<path class="ln" d="${pts.map((p,i)=>(i?"L":"M")+p[0].toFixed(1)+" "+p[1].toFixed(1)).join(" ")}"/>`:(pts.length?`<circle class="one" cx="${pts[0][0].toFixed(1)}" cy="${pts[0][1].toFixed(1)}" r="3.5"/>`:"");
   const lab=mini?"":`<text x="${pl}" y="${H-3}">${dFmt(start)}</text><text x="${(W+pl)/2}" y="${H-3}" text-anchor="middle">${dFmt(dAdd(start,Math.floor((n-1)/2)))}</text><text x="${W-pr}" y="${H-3}" text-anchor="end">${dFmt(dAdd(start,n-1))}</text>`;
-  return `<svg class="acch ${mini?"mini":""}" viewBox="0 0 ${W} ${H}" role="img" aria-label="accuracy over time">${grid}${tg}${bars}${dots}${path}${lab}</svg>`;
+  return `<svg class="acch ${mini?"mini":""}" viewBox="0 0 ${W} ${H}" ${mini?'preserveAspectRatio="none"':""} role="img" aria-label="accuracy over time">${grid}${tg}${bars}${dots}${path}${lab}</svg>`;
 }
 
 /* ---------- goals: a target by a date (accuracy, exam marks answered, or textbook sections read) ---------- */
@@ -1481,15 +1481,31 @@ function goalBox(id){
     DIRTY.add("_me"); save(); m.remove(); route();
   };
 }
-function goalsPanel(){   // the small panel on Today
+/* Today's top panel: accuracy number + small trend (right side) and a strip of goals underneath */
+function accMini(){
   const today=dayKey(), by=accByDay(""), start=dAdd(today,-29), [A,B,est]=accSum(by,"all",start,30), [PA,PB]=accSum(by,"all",dAdd(start,-30),30);
   const pct=B?Math.round(A/B*100):null, pp=PB?Math.round(PA/PB*100):null;
-  const st=goalsLive().filter(g=>dDiff(today,g.date)>=-3).slice(0,3).map(goalState);
+  // the trend starts at the first day with answers, so a new log fills the width instead of sitting in a corner
+  const first=Object.keys(by).filter(k=>k>=start&&accPair(by[k],"all")[1]>0).sort()[0], n=first?Math.max(2,dDiff(first,today)+1):0;
+  return `<a class="hacc" href="#/stats" title="open the accuracy trend"><span class="hnum"><b>${pct==null?"–":(est?"~":"")+pct+"%"}</b><span>accuracy${pct!=null&&pp!=null?` · ${pct>=pp?"▲":"▼"}${Math.abs(pct-pp)}`:" · 30 days"}</span></span>
+    <span class="hspark">${n?accChart(by,"all",dAdd(today,-(n-1)),n,{mini:true}):""}</span><em>→</em></a>`;
+}
+function goalStrip(){
+  const st=goalsLive().filter(g=>dDiff(dayKey(),g.date)>=-3).slice(0,3).map(goalState);
   const need=Math.max(0,...st.filter(o=>o.g.m==="marks"&&!o.hit&&o.need).map(o=>Math.ceil(o.need))), nv=Math.min(100,Math.ceil(need/5)*5);
-  return `<div class="accrow"><div><p class="lab">accuracy · last 30 days</p><b class="accbig">${pct==null?"–":(est?"~":"")+pct+"%"}</b>${pct!=null&&pp!=null?`<span class="small mute"> ${pct>=pp?"▲":"▼"} ${Math.abs(pct-pp)} vs before</span>`:""}</div>${B?accChart(by,"all",start,30,{mini:true}):""}</div>
-    ${st.map(o=>goalRow(o,true)).join("")}
-    ${need>WT()?`<button class="btn sm ghost" style="margin-top:8px" data-setwt="${nv}">raise exam marks to ${nv} a day to hit your goal</button>`:""}
-    <p class="small" style="margin:10px 0 0"><button class="linkb" data-gadd="1">${st.length?"add a goal":"set a goal (mocks, final exams…)"}</button></p>`;
+  if (!st.length) return `<div class="hgoals none"><button class="linkb" data-gadd="1">set a goal</button><span>for your mocks or finals</span></div>`;
+  return `<div class="hgoals">${st.map(o=>{ const g=o.g, pc=g.m==="acc"?"%":"";
+      return `<button class="hgoal ${o.hit?"hit":o.pace==="behind"?"late":""}" data-ge="${esc(g.id)}" title="${esc(GM[g.m])}: ${esc(o.txt)}"><span class="gh"><b>${esc(g.name)}</b><span>${o.left<0?"passed":o.left===0?"today":plural(o.left,"day")}</span></span>
+        <span class="gbar"><i style="width:${Math.round(o.frac*100)}%"></i></span><span class="gs">${o.cur==null?"not enough answers yet":`${o.cur}${pc} of ${g.target}${pc} ${{acc:"accuracy",marks:"marks",read:"sections"}[g.m]}`}${o.pace==="behind"?" · behind":o.hit?" · reached":""}</span></button>`; }).join("")}</div>
+    ${need>WT()?`<p class="hneed"><button class="linkb" data-setwt="${nv}">raise exam marks to ${nv} a day</button> to hit your goal</p>`:""}`;
+}
+/* both columns end level: open as many weekly-check details as fit beside the plan, then stretch whatever is left over */
+function evenCols(){
+  const g=$(".tgrid"); if (!g) return; const [l,r]=g.children, ds=[...g.querySelectorAll("details.cpat")];
+  g.classList.remove("even"); ds.forEach(d=>d.open=false);
+  if (!matchMedia("(min-width:760px)").matches) return;
+  for (const d of ds){ d.open=true; if (r.offsetHeight>l.offsetHeight){ d.open=false; break; } }
+  g.classList.add("even");
 }
 async function statsPage(){
   setSubjectTheme(""); $("#where").textContent="accuracy";
@@ -1609,7 +1625,7 @@ async function findPage(q0){
     if (q.length<2){ box.innerHTML=`<p class="mute small" style="margin-top:14px">Search any term from your notes and glossaries. You land on the topic it lives in.</p>`; return; }
     const {hits,more}=termSearch(q,IX);
     box.innerHTML=(hits.length?hits.map((h,i)=>{ const e=h.e, rd=e.sub&&readList(e.u,e.sid).find(it=>it.s===e.sub), s=DB.subjects.find(x=>x.id===e.sid);
-        return `<div class="hit"><div class="hh"><i class="sd" style="background:${s?s.color:"#888"}"></i><b>${esc(e.t)}</b>${e.kind==="topic"?`<span class="tag">topic</span>`:""}</div>
+        return `<div class="thit"><div class="hh"><i class="sd" style="background:${s?s.color:"#888"}"></i><b>${esc(e.t)}</b>${e.kind==="topic"?`<span class="tag">topic</span>`:""}</div>
           ${e.d?`<p class="hd">${fmt(e.d.length>420?e.d.slice(0,420)+"…":e.d)}</p>`:""}
           <p class="small mute hw">${termWhere(e)}</p>
           <div class="row"><button class="btn sm ghost" data-go="${termLink(e)}">${e.sub?"open in notes":"open the glossary"}</button>${rd?`<button class="btn sm ghost" data-go="#/${e.sid}/u/${e.u.file}/reading">textbook</button>`:""}</div></div>`; }).join("")
