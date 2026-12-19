@@ -437,8 +437,6 @@ async function todayPage(){
   const P=d.plan, it=planRead(P), W=planQ(P.w), WS=P.ws.map(planQ).filter(Boolean), T=S.timer;
   const ok=Object.fromEntries(CORE.map(c=>[c.k,c.done(d)])), done=CORE.filter(c=>ok[c.k]).length;
   const weakOf=(sid,file,sub)=>scores.find(x=>x.sid===sid&&x.u.file===file&&x.sub===sub);
-  const days=[...Array(30)].map((_,i)=>{ const x=new Date(); x.setDate(x.getDate()-29+i); const sc=dayScore(S.day&&S.day[dayKey(x)]);
-    return `<i class="d" style="--a:${Math.min(1,sc).toFixed(2)}" title="${dayKey(x)} · ${Math.round(sc*100)}%"></i>`; }).join("");
   const st=streak(), dot=sid=>{ const s=DB.subjects.find(z=>z.id===sid); return `<i class="sd" style="background:${s?s.color:"#888"}"></i>`; };
   const box=k=>`<input type="checkbox" data-h="${k}" ${ok[k]?"checked":""} ${k==="check"?"disabled":""}>`;
 
@@ -495,7 +493,7 @@ async function todayPage(){
   <header class="th"><h1>today</h1><span class="date">${new Date().toLocaleDateString("en-GB",{weekday:"short",day:"numeric",month:"short"}).toLowerCase()}</span></header>
   <div class="panel hero"><div class="hl">${dial(Math.round(prog.all*100),100,"% today")}
    <div class="pbars">${prog.rows.map(r=>`<div class="pbar ${r.f>=1?"hit":""}"><span>${r.t}</span><i><b style="width:${Math.round(r.f*100)}%"></b></i><em>${r.v}</em></div>`).join("")}</div></div>
-   <div class="hr">${accMini()}<div class="hstreak"><span class="dots">${days}</span><p><b class="${st?"on":""}">${st?st+"-day streak":"no streak"}</b> · ${wk7} marks this week</p></div></div>
+   <div class="hr">${accMini(st, wk7)}</div>
    ${goalStrip()}
   </div>
   <div class="tgrid">
@@ -1481,19 +1479,26 @@ function goalBox(id){
     DIRTY.add("_me"); save(); m.remove(); route();
   };
 }
-/* Today's top panel: accuracy number + small trend (right side) and a strip of goals underneath */
-function accMini(){
-  const today=dayKey(), by=accByDay(""), start=dAdd(today,-29), [A,B,est]=accSum(by,"all",start,30), [PA,PB]=accSum(by,"all",dAdd(start,-30),30);
+/* Today's top panel, right side: one column per day = accuracy bar (brighter the more you answered), streak square under it,
+   7-day average drawn over the bars. 14 days while the history is short, 30 once it's longer. */
+function accMini(st, wk7){
+  const today=dayKey(), by=accByDay(""), has=k=>accPair(by[k],"all")[1]>0;
+  const n=Object.keys(by).some(k=>k>=dAdd(today,-29)&&k<dAdd(today,-13)&&has(k))?30:14, start=dAdd(today,-(n-1));
+  const [A,B,est]=accSum(by,"all",start,n), [PA,PB]=accSum(by,"all",dAdd(start,-n),n);
   const pct=B?Math.round(A/B*100):null, pp=PB?Math.round(PA/PB*100):null;
-  // the trend starts at the first day with answers, so a new log fills the width instead of sitting in a corner
-  const first=Object.keys(by).filter(k=>k>=start&&accPair(by[k],"all")[1]>0).sort()[0], n=first?Math.max(2,dDiff(first,today)+1):0;
-  return `<a class="hacc" href="#/stats" title="open the accuracy trend"><span class="hnum"><b>${pct==null?"–":(est?"~":"")+pct+"%"}</b><span>accuracy${pct!=null&&pp!=null?` · ${pct>=pp?"▲":"▼"}${Math.abs(pct-pp)}`:" · 30 days"}</span></span>
-    <span class="hspark">${n?accChart(by,"all",dAdd(today,-(n-1)),n,{mini:true}):""}</span><em>→</em></a>`;
+  const ks=[...Array(n)].map((_,i)=>dAdd(start,i)), top=Math.max(1,...ks.map(k=>accPair(by[k],"all")[1])), pts=[];
+  const cols=ks.map((k,i)=>{ const [a,b]=accPair(by[k],"all"), p=b?Math.round(a/b*100):0, [ra,rb]=accSum(by,"all",dAdd(k,-6),7), sc=Math.min(1,dayScore(S.day&&S.day[k]));
+    if (rb>=3) pts.push(`${((i+.5)/n*100).toFixed(2)},${(100-ra/rb*100).toFixed(1)}`);
+    return `<span class="hday" title="${dFmt(k)}: ${b?`${p}% (${a}/${b})${by[k].est?", estimated":""}`:"no answers"} · plan ${Math.round(sc*100)}%"><span class="hbar">${b?`<i style="height:${Math.max(4,p)}%;opacity:${(.4+.6*Math.sqrt(b/top)).toFixed(2)}"></i>`:""}</span><i class="d" style="--a:${sc.toFixed(2)}"></i></span>`; }).join("");
+  return `<a class="hacc" href="#/stats" title="open the accuracy trend"><span class="hhead"><b>${pct==null?"–":(est?"~":"")+pct+"%"}</b><span>accuracy${pct!=null&&pp!=null?` · ${pct>=pp?"▲":"▼"}${Math.abs(pct-pp)}`:""}</span>
+      <span class="hst"><em class="${st?"on":""}">${st?st+"-day streak":"no streak"}</em> · ${wk7} marks this week</span></span>
+    <span class="hplot dots" style="--n:${n}">${cols}${pts.length>1?`<svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><polyline points="${pts.join(" ")}"/></svg>`:""}</span>
+    <span class="hax"><span>${dFmt(start)}</span><span>today</span></span></a>`;
 }
 function goalStrip(){
   const st=goalsLive().filter(g=>dDiff(dayKey(),g.date)>=-3).slice(0,3).map(goalState);
   const need=Math.max(0,...st.filter(o=>o.g.m==="marks"&&!o.hit&&o.need).map(o=>Math.ceil(o.need))), nv=Math.min(100,Math.ceil(need/5)*5);
-  if (!st.length) return `<div class="hgoals none"><button class="linkb" data-gadd="1">set a goal</button><span>for your mocks or finals</span></div>`;
+  if (!st.length) return "";   // goals are added from the accuracy page
   return `<div class="hgoals">${st.map(o=>{ const g=o.g, pc=g.m==="acc"?"%":"";
       return `<button class="hgoal ${o.hit?"hit":o.pace==="behind"?"late":""}" data-ge="${esc(g.id)}" title="${esc(GM[g.m])}: ${esc(o.txt)}"><span class="gh"><b>${esc(g.name)}</b><span>${o.left<0?"passed":o.left===0?"today":plural(o.left,"day")}</span></span>
         <span class="gbar"><i style="width:${Math.round(o.frac*100)}%"></i></span><span class="gs">${o.cur==null?"not enough answers yet":`${o.cur}${pc} of ${g.target}${pc} ${{acc:"accuracy",marks:"marks",read:"sections"}[g.m]}`}${o.pace==="behind"?" · behind":o.hit?" · reached":""}</span></button>`; }).join("")}</div>
