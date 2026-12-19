@@ -1479,20 +1479,27 @@ function goalBox(id){
     DIRTY.add("_me"); save(); m.remove(); route();
   };
 }
-/* Today's top panel, right side: one column per day = accuracy bar (brighter the more you answered), streak square under it,
-   7-day average drawn over the bars. 14 days while the history is short, 30 once it's longer. */
+/* Today's top panel, right side: one line = 7-day average accuracy, from your first answers (7 to 30 days).
+   Day squares sit underneath as the axis; hovering a day shows its numbers. */
 function accMini(st, wk7){
-  const today=dayKey(), by=accByDay(""), has=k=>accPair(by[k],"all")[1]>0;
-  const n=Object.keys(by).some(k=>k>=dAdd(today,-29)&&k<dAdd(today,-13)&&has(k))?30:14, start=dAdd(today,-(n-1));
+  const today=dayKey(), by=accByDay(""), last30=[...Array(30)].map((_,i)=>dAdd(today,i-29));
+  const f=last30.findIndex(k=>accPair(by[k],"all")[1]>0), ks=last30.slice(f<0?23:Math.min(f,23)), n=ks.length, start=ks[0];
   const [A,B,est]=accSum(by,"all",start,n), [PA,PB]=accSum(by,"all",dAdd(start,-n),n);
   const pct=B?Math.round(A/B*100):null, pp=PB?Math.round(PA/PB*100):null;
-  const ks=[...Array(n)].map((_,i)=>dAdd(start,i)), top=Math.max(1,...ks.map(k=>accPair(by[k],"all")[1])), pts=[];
-  const cols=ks.map((k,i)=>{ const [a,b]=accPair(by[k],"all"), p=b?Math.round(a/b*100):0, [ra,rb]=accSum(by,"all",dAdd(k,-6),7), sc=Math.min(1,dayScore(S.day&&S.day[k]));
-    if (rb>=3) pts.push(`${((i+.5)/n*100).toFixed(2)},${(100-ra/rb*100).toFixed(1)}`);
-    return `<span class="hday" title="${dFmt(k)}: ${b?`${p}% (${a}/${b})${by[k].est?", estimated":""}`:"no answers"} · plan ${Math.round(sc*100)}%"><span class="hbar">${b?`<i style="height:${Math.max(4,p)}%;opacity:${(.4+.6*Math.sqrt(b/top)).toFixed(2)}"></i>`:""}</span><i class="d" style="--a:${sc.toFixed(2)}"></i></span>`; }).join("");
-  return `<a class="hacc" href="#/stats" title="open the accuracy trend"><span class="hhead"><b>${pct==null?"–":(est?"~":"")+pct+"%"}</b><span>accuracy${pct!=null&&pp!=null?` · ${pct>=pp?"▲":"▼"}${Math.abs(pct-pp)}`:""}</span>
-      <span class="hst"><em class="${st?"on":""}">${st?st+"-day streak":"no streak"}</em> · ${wk7} marks this week</span></span>
-    <span class="hplot dots" style="--n:${n}">${cols}${pts.length>1?`<svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><polyline points="${pts.join(" ")}"/></svg>`:""}</span>
+  const avg=ks.map(k=>{ const [a,b]=accSum(by,"all",dAdd(k,-6),7); return b?a/b*100:null; }), got=avg.filter(v=>v!=null);
+  const lo=got.length?Math.max(0,Math.floor((Math.min(...got)-10)/10)*10):0, y=v=>(100-v)/(100-lo)*100;
+  const pts=avg.map((v,i)=>v==null?null:[(i+.5)/n*100,y(v)]).filter(Boolean), end=pts[pts.length-1];
+  // smooth, but never past the real values (monotone cubic)
+  const sl=pts.slice(1).map((p,i)=>(p[1]-pts[i][1])/(p[0]-pts[i][0]));
+  const m=pts.map((_,i)=>{ const a=sl[i-1], b=sl[i]; return a==null||b==null||a*b<=0?0:2*a*b/(a+b); });
+  const line=pts.map((p,i)=>{ if (!i) return `M${p[0].toFixed(2)},${p[1].toFixed(2)}`; const q=pts[i-1], h=(p[0]-q[0])/3;
+    return `C${(q[0]+h).toFixed(2)},${(q[1]+m[i-1]*h).toFixed(2)} ${(p[0]-h).toFixed(2)},${(p[1]-m[i]*h).toFixed(2)} ${p[0].toFixed(2)},${p[1].toFixed(2)}`; }).join("");
+  const cols=ks.map((k,i)=>{ const [a,b]=accPair(by[k],"all"), sc=Math.min(1,dayScore(S.day&&S.day[k])), v=avg[i];
+    return `<span class="hday"><span class="hcol">${v==null?"":`<i class="hdot" style="top:${y(v).toFixed(1)}%"></i>`}</span><i class="d" style="--a:${sc.toFixed(2)}"></i>
+      <span class="htip${i<n/3?" l":i>=n*2/3?" r":""}"><b>${v==null?"–":Math.round(v)+"%"}</b> 7-day average<br>${dFmt(k)}: ${b?`${a}/${b} marks${by[k].est?", estimated":""}`:"no answers"} · plan ${Math.round(sc*100)}%</span></span>`; }).join("");
+  return `<a class="hacc" href="#/stats" aria-label="accuracy ${pct==null?"not known yet":pct+"%"}, open the accuracy page"><span class="hhead"><b>${pct==null?"–":(est?"~":"")+pct+"%"}</b><span>accuracy${pct!=null&&pp!=null?` · ${pct>=pp?"▲":"▼"}${Math.abs(pct-pp)}`:""}</span>
+      <span class="hst">${st?`<em>${st}-day streak</em>`:`${wk7} marks this week`}</span></span>
+    <span class="hplot dots" style="--n:${n}">${cols}<span class="hline">${pts.length?`<svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><defs><linearGradient id="hfill" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#e89e50" stop-opacity=".2"/><stop offset="1" stop-color="#e89e50" stop-opacity="0"/></linearGradient></defs>${pts.length>1?`<path class="fill" d="${line}L${end[0].toFixed(2)},100L${pts[0][0].toFixed(2)},100Z"/><path class="ln" d="${line}"/>`:""}</svg><i class="hend" style="left:${end[0].toFixed(2)}%;top:${end[1].toFixed(1)}%"></i><u>100%</u><u>${lo}%</u>`:""}</span></span>
     <span class="hax"><span>${dFmt(start)}</span><span>today</span></span></a>`;
 }
 function goalStrip(){
