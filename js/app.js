@@ -1479,11 +1479,32 @@ function goalBox(id){
     DIRTY.add("_me"); save(); m.remove(); route();
   };
 }
-/* Today's top panel, right side: one line = 7-day average accuracy, from your first answers (7 to 30 days).
+/* ---------- all-time work (accuracy page) ---------- */
+/* how lit a day's square is: every finished task counts, part-finished ones count in part, and any work at all shows. The streak still uses dayScore. */
+function dayProg(d){ if (!d) return 0; if (!d.plan) return Math.min(1,dayScore(d));
+  const part={anki:d.ak&&d.ak.r>0?d.ak.r/(d.ak.r+(d.ak.due||0)+(d.ak.nw||0)):0, read:0, check:(d.wm||0)/(d.wt||WT())};
+  return CORE.reduce((a,c)=>a+(c.done(d)?1:Math.min(.9,part[c.k]||0)),0)/CORE.length; }
+const dayAny=d=>!!d&&(["q","fc","w","wm","min","rd"].some(f=>d[f]>0)||(d.ak&&d.ak.r>0)||(d.h||[]).length>0);
+const dayLit=d=>dayAny(d)?Math.max(.28,dayProg(d)):0;
+function dayText(d){ if (!dayAny(d)) return "nothing logged";
+  return [d.wm>0?plural(d.wm,"exam mark"):"", d.q>0?plural(d.q,"quiz answer"):"", d.ak&&d.ak.r>0?plural(d.ak.r,"anki review"):"", d.fc>0?plural(d.fc,"flashcard"):"",
+    d.rd>0||(d.h||[]).includes("read")?"reading":"", !(d.ak&&d.ak.r>0)&&(d.h||[]).includes("anki")?"anki":""].filter(Boolean).join(" · ")||"some work"; }
+function workAll(){
+  const today=dayKey(), D=S.day||{}, ks=Object.keys(D).filter(k=>k<=today&&dayAny(D[k])).sort(), sum=f=>ks.reduce((a,k)=>a+(f(D[k])||0),0);
+  let best=0, run=0, prev=null; for (const k of ks){ if (dayScore(D[k])<.5) continue; run=prev&&dDiff(prev,k)===1?run+1:1; prev=k; best=Math.max(best,run); }
+  const tiles=[[ks.length,"days worked"],[sum(d=>d.wm),"exam marks"],[sum(d=>d.q),"quiz answers"],[sum(d=>d.ak&&d.ak.r),"anki reviews"],[Object.values(S.rd||{}).filter(r=>r&&r.v>=2).length,"sections read"],[best,"best streak"]];
+  const dow=(new Date(today+"T12:00:00").getDay()+6)%7, weeks=Math.min(53,Math.max(26,ks.length?Math.ceil((dDiff(ks[0],today)+7-dow)/7)+1:26)), start=dAdd(today,-dow-(weeks-1)*7);
+  let cells="", months="", lm="";
+  for (let w=0;w<weeks;w++){ const mk=dAdd(start,w*7), m=mk.slice(5,7); if (m!==lm){ if (w<weeks-1) months+=`<span style="grid-column:${w+1}">${MON[+m-1]}</span>`; lm=m; }
+    for (let i=0;i<7;i++){ const k=dAdd(mk,i); cells+=k>today?"<i></i>":`<i class="d" style="--a:${dayLit(D[k]).toFixed(2)}" title="${dFmt(k)}: ${dayText(D[k])}"></i>`; } }
+  return `<h2 class="sech">all your work${ks.length?` <span class="since">since ${dFmt(ks[0])}</span>`:""}</h2>
+   <div class="panel workall"><div class="wtiles">${tiles.map(([v,l])=>`<div><b>${v.toLocaleString("en-GB")}</b><span>${l}</span></div>`).join("")}</div>
+    <div class="wcal" style="--w:${weeks}"><div class="wmon">${months}</div><div class="wgrid dots">${cells}</div></div></div>`;
+}
+/* Today's top panel, right side: one line = 7-day average accuracy, last 30 days.
    Day squares sit underneath as the axis; hovering a day shows its numbers. */
 function accMini(st, wk7){
-  const today=dayKey(), by=accByDay(""), last30=[...Array(30)].map((_,i)=>dAdd(today,i-29));
-  const f=last30.findIndex(k=>accPair(by[k],"all")[1]>0), ks=last30.slice(f<0?23:Math.min(f,23)), n=ks.length, start=ks[0];
+  const today=dayKey(), by=accByDay(""), ks=[...Array(30)].map((_,i)=>dAdd(today,i-29)), n=ks.length, start=ks[0];
   const [A,B,est]=accSum(by,"all",start,n), [PA,PB]=accSum(by,"all",dAdd(start,-n),n);
   const pct=B?Math.round(A/B*100):null, pp=PB?Math.round(PA/PB*100):null;
   const avg=ks.map(k=>{ const [a,b]=accSum(by,"all",dAdd(k,-6),7); return b?a/b*100:null; }), got=avg.filter(v=>v!=null);
@@ -1494,9 +1515,9 @@ function accMini(st, wk7){
   const m=pts.map((_,i)=>{ const a=sl[i-1], b=sl[i]; return a==null||b==null||a*b<=0?0:2*a*b/(a+b); });
   const line=pts.map((p,i)=>{ if (!i) return `M${p[0].toFixed(2)},${p[1].toFixed(2)}`; const q=pts[i-1], h=(p[0]-q[0])/3;
     return `C${(q[0]+h).toFixed(2)},${(q[1]+m[i-1]*h).toFixed(2)} ${(p[0]-h).toFixed(2)},${(p[1]-m[i]*h).toFixed(2)} ${p[0].toFixed(2)},${p[1].toFixed(2)}`; }).join("");
-  const cols=ks.map((k,i)=>{ const [a,b]=accPair(by[k],"all"), sc=Math.min(1,dayScore(S.day&&S.day[k])), v=avg[i];
-    return `<span class="hday"><span class="hcol">${v==null?"":`<i class="hdot" style="top:${y(v).toFixed(1)}%"></i>`}</span><i class="d" style="--a:${sc.toFixed(2)}"></i>
-      <span class="htip${i<n/3?" l":i>=n*2/3?" r":""}"><b>${v==null?"–":Math.round(v)+"%"}</b> 7-day average<br>${dFmt(k)}: ${b?`${a}/${b} marks${by[k].est?", estimated":""}`:"no answers"} · plan ${Math.round(sc*100)}%</span></span>`; }).join("");
+  const cols=ks.map((k,i)=>{ const [a,b]=accPair(by[k],"all"), d=S.day&&S.day[k], v=avg[i];
+    return `<span class="hday"><span class="hcol">${v==null?"":`<i class="hdot" style="top:${y(v).toFixed(1)}%"></i>`}</span><i class="d" style="--a:${dayLit(d).toFixed(2)}"></i>
+      <span class="htip${i<n/3?" l":i>=n*2/3?" r":""}"><b>${v==null?"–":Math.round(v)+"%"}</b> 7-day average<br>${dFmt(k)}: ${b?`${a}/${b} marks${by[k].est?", estimated":""}`:"no answers"} · plan ${Math.round(dayProg(d)*100)}%</span></span>`; }).join("");
   return `<a class="hacc" href="#/stats" aria-label="accuracy ${pct==null?"not known yet":pct+"%"}, open the accuracy page"><span class="hhead"><b>${pct==null?"–":(est?"~":"")+pct+"%"}</b><span>accuracy${pct!=null&&pp!=null?` · ${pct>=pp?"▲":"▼"}${Math.abs(pct-pp)}`:""}</span>
       <span class="hst">${st?`<em>${st}-day streak</em>`:`${wk7} marks this week`}</span></span>
     <span class="hplot dots" style="--n:${n}">${cols}<span class="hline">${pts.length?`<svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><defs><linearGradient id="hfill" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#e89e50" stop-opacity=".2"/><stop offset="1" stop-color="#e89e50" stop-opacity="0"/></linearGradient></defs>${pts.length>1?`<path class="fill" d="${line}L${end[0].toFixed(2)},100L${pts[0][0].toFixed(2)},100Z"/><path class="ln" d="${line}"/>`:""}</svg><i class="hend" style="left:${end[0].toFixed(2)}%;top:${end[1].toFixed(1)}%"></i><u>100%</u><u>${lo}%</u>`:""}</span></span>
@@ -1544,6 +1565,7 @@ async function statsPage(){
     ${accChart(by,V.kind,start,n,{goals:gl})}
     <p class="small mute" style="margin:6px 0 0">line = 7-day average · dots = each day · bars = how much you did${est?` · hollow = estimated: before ${esc(dFmt(S.accFrom||today))} only your latest attempt at each question was saved`:""}</p>
    </div>
+   ${workAll()}
    <h2 class="sech">goals <button class="linkb" data-gadd="1">add a goal</button></h2>
    <div class="panel">${goalsLive().length?goalsLive().map(g=>goalRow(goalState(g),true)).join(""):`<span class="mute small">set a target by a date, e.g. 80% accuracy by your mocks. The daily plan leans towards what you're behind on.</span>`}</div>
    <h2 class="sech">by unit</h2>

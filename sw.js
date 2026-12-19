@@ -12,7 +12,7 @@ self.addEventListener("fetch", e => {
   const r = e.request, u = new URL(r.url);
   if (r.method !== "GET" || u.origin !== location.origin) return;
   if (r.mode === "navigate") {
-    e.respondWith(fetch(r).then(res => { const cp = res.clone(); caches.open(C).then(c => c.put("./index.html", cp)); return res; })
+    e.respondWith(fetch(r.url, {cache: "no-cache"}).then(res => { const cp = res.clone(); caches.open(C).then(c => c.put("./index.html", cp)); return res; })
       .catch(() => caches.match("./index.html")));
     return;
   }
