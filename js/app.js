@@ -58,13 +58,22 @@ function msLockBox(){
 function record(subj, item, ok){
   const k = qk(subj,item.id), r = S.q[k] || {c:0,n:0};
   r.n++; if (ok) r.c++; r.last = ok ? 1 : 0; r.t = Date.now(); S.q[k] = r; bump("q");
+  accLog(subj, item.unit, {q:1, qc:ok?1:0});
+}
+/* accuracy log: per day and unit [quiz answers, quiz correct, exam marks tried, exam marks got, saved-at].
+   Started 19 Dec 2026 (S.accFrom); earlier days are estimated from each question's latest attempt (see accByDay). */
+function accLog(sid, unit, f){
+  const d=dayRec(), k=sid+":"+(unit||""); d.acc=d.acc||{}; const a=d.acc[k]=d.acc[k]||[0,0,0,0,0];
+  a[0]+=f.q||0; a[1]+=f.qc||0; a[2]+=f.wm||0; a[3]+=f.wg||0;
+  a[1]=Math.max(0,Math.min(a[1],a[0])); a[3]=Math.max(0,Math.min(a[3],a[2])); a[4]=Date.now();
+  if (!S.accFrom) S.accFrom=dayKey(); d.t=Date.now(); DIRTY.add("_me");
 }
 
 /* ---------- sync: when opened from the claude.ai link, progress is kept in your Claude account ---------- */
 let CLOUD = null; const DIRTY = new Set();
 const tOf = v => typeof v === "number" ? Math.abs(v) : (v && v.t) || 0;
 function sliceOf(sid){
-  if (sid==="_me") return {day:S.day||{}, akw:S.akw||null, mskey:S.mskey||null, wt:S.wt||null, coach:S.coach||null, gq:S.gq||null};
+  if (sid==="_me") return {day:S.day||{}, akw:S.akw||null, mskey:S.mskey||null, wt:S.wt||null, coach:S.coach||null, gq:S.gq||null, goals:S.goals||null, accFrom:S.accFrom||null};
   const p = sid + ":", pick = m => Object.fromEntries(Object.entries(m||{}).filter(([k]) => k.startsWith(p)));
   return {q: pick(S.q), w: pick(S.w), fc: pick(S.fc), rd: pick(S.rd), p1: S.p1[sid] || null, rs: (S.rs||{})[sid] || 0};
 }
@@ -73,12 +82,16 @@ function mergeIn(sid, R){
     if (R.akw && (!S.akw || (R.akw.t||0)>(S.akw.t||0))){ S.akw=R.akw; ch=true; }
     if (R.wt && (!S.wt || (R.wt.t||0)>(S.wt.t||0))){ S.wt=R.wt; ch=true; }
     if (R.coach && (!S.coach || (R.coach.t||0)>(S.coach.t||0))){ S.coach=R.coach; ch=true; }
+    if (R.accFrom && (!S.accFrom || R.accFrom<S.accFrom)){ S.accFrom=R.accFrom; ch=true; }
+    for (const g of (R.goals||[])){ S.goals=S.goals||[]; const m=S.goals.find(x=>x.id===g.id);   // goals: newest edit wins (a deleted goal stays as del:1)
+      if (!m){ S.goals.push(g); ch=true; } else if ((g.t||0)>(m.t||0)){ Object.assign(m,g); ch=true; } }
     for (const [k,l] of Object.entries(R.gq||{})){ S.gq=S.gq||{}; const mine=S.gq[k]=S.gq[k]||[];   // AI-written questions: union by id
       for (const q of l) if (!mine.some(x=>x.id===q.id)){ mine.push(q); ch=true; } }
     if (R.mskey && !S.mskey){ S.mskey=R.mskey; ch=true; msUnlock(R.mskey).then(ok=>{ if (ok) route(); }); }
     for (const [k,r] of Object.entries(R.day||{})){ const l=S.day[k]||{h:[]}; const m={...l};
     for (const f of ["q","fc","w","wm","wt","min","rd","t"]) if ((r[f]||0)>(l[f]||0)){ m[f]=r[f]; ch=true; }
     if (r.ak && (!l.ak || (r.ak.t||0)>(l.ak.t||0))){ m.ak=r.ak; ch=true; }
+    if (r.acc){ m.acc={...(l.acc||{})}; for (const [uk,a] of Object.entries(r.acc)){ const b=m.acc[uk]; if (!b || (a[4]||0)>(b[4]||0)){ m.acc[uk]=a; ch=true; } } }   // per unit: the newer save wins
     if (r.plan && (!l.plan || (r.plan.at||Infinity)<(l.plan.at||Infinity) || (r.plan.at===l.plan.at && ((r.plan.ws && !l.plan.ws) || (r.plan.n||0)>(l.plan.n||0))))){ m.plan=r.plan; ch=true; }   // both devices keep the first plan made that day
     const h=[...new Set([...(l.h||[]),...(r.h||[])])]; if (h.length!==(l.h||[]).length) ch=true; m.h=h; S.day[k]=m; } return ch; }
   S.rs = S.rs || {}; const rs = Math.max(S.rs[sid]||0, R.rs||0); S.rs[sid] = rs; let changed = false;
@@ -219,6 +232,8 @@ async function route(){
   const parts = location.hash.replace(/^#\/?/,"").split("/").filter(Boolean).map(decodeURIComponent);
   if (!DB.subjects.length) DB.subjects = (await getData("subjects.json")).subjects;
   if (!parts.length || parts[0]==="today") { quitTo=null; return todayPage(); }
+  if (parts[0]==="stats") { quitTo=null; return statsPage(); }
+  if (parts[0]==="find") { quitTo=null; return findPage(parts[1]||""); }
   let sid = parts[0] || S.subj || DB.subjects[0].id;
   if (!DB.subjects.find(s=>s.id===sid)) sid = DB.subjects[0].id;
   if (S.subj !== sid){ S.subj = sid; save(); }
@@ -317,6 +332,7 @@ async function topicScores(sids=DB.subjects.map(s=>s.id)){
         out.push({s, sid, u, sub:id, title:st?st.title:u.name, rd, ...x}); }
     }
   }
+  const gb=goalBoost(); for (const x of out) if (gb[x.sid]) x.score*=gb[x.sid];   // an accuracy goal that's behind pushes that subject's weak topics up
   return out.sort((p,q)=>q.score-p.score);
 }
 function weakWhy(x){
@@ -467,10 +483,12 @@ async function todayPage(){
   const more=scores.filter(x=>!(it&&x.sid===it.sid&&x.u.file===it.u.file&&x.sub===it.s)).slice(0,3);
   const q2=pickQ(scores.slice(1), null, new Set(P.ws.map(x=>x.id))), Q2=planQ(q2), wu=scores[0];
   const gx=scores.find(x=>x.sub&&!(x.u.written||[]).some(q=>q.s===x.sub&&!(S.w[qk(x.sid,q.id)]||{}).n));   // weak topic with no untried question left
+  const rgs=goalsLive().map(goalState).find(o=>o.g.m==="read"&&o.pace==="behind"), gr=rgs&&goalReadPick(rgs.g,scores);
   const extra=[
     gx&&aiKey()?`<button class="wrow" data-gen="1">${dot(gx.sid).replace("sd","")}<span>new AI question: ${esc(gx.title)}</span><em style="color:var(--ink2)">bank used up</em></button>`:"",
     Q2?`<button class="wrow" data-go="#/${Q2.sid}/u/${Q2.file}/written/${encodeURIComponent(Q2.id)}">${dot(Q2.sid).replace("sd","")}<span>another exam question: ${esc(Q2.q.s||Q2.u.name)}</span><em style="color:var(--ink2)">${Q2.q.m} marks</em></button>`:"",
     wu?`<button class="wrow" data-go="#/${wu.sid}/u/${wu.u.file}">${dot(wu.sid).replace("sd","")}<span>quick quiz: ${esc(wu.u.name)}</span><em style="color:var(--ink2)">unit page</em></button>`:"",
+    gr?`<button class="wrow" data-go="#/${gr.sid}/u/${gr.file}/reading">${dot(gr.sid).replace("sd","")}<span>read: ${esc(gr.title)}</span><em style="color:var(--ink2)">behind on your reading goal</em></button>`:"",
   ].join("");
 
   app.innerHTML=`${subjectSwitcher(true)}
@@ -486,6 +504,7 @@ async function todayPage(){
    <section>
     <h2>weakest right now</h2><div class="panel" id="weak">${scores.length?weakRows(scores.slice(0,5)):`<span class="mute small">nothing weak yet: do some anki, quizzes or exam questions</span>`}</div>
     <h2 style="margin-top:18px">weekly check</h2><div class="panel coach" id="coach">${coachHtml()}</div>
+    <h2 style="margin-top:18px">goals <span><a class="linkb" href="#/stats">accuracy trend →</a></span></h2><div class="panel goals" id="goalbox">${goalsPanel()}</div>
     ${extra?`<h2 style="margin-top:18px">got more time?</h2><div class="panel" id="more">${extra}</div>`:""}
    </section>
   </div>
@@ -504,11 +523,15 @@ async function todayPage(){
   const coachUp=()=>{ const el=$("#coach"); if (el){ el.innerHTML=coachHtml(); const b=$("#crun"); if (b) b.onclick=async()=>{ b.textContent="checking…"; await coachRun(true); coachUp(); }; } };
   coachUp();
   if (aiKey() && (!S.coach || Date.now()-S.coach.t>6.5*864e5) && coachItems().length>=3) coachRun().then(ok=>{ if (ok) coachUp(); });
-  app.querySelectorAll("[data-wt]").forEach(b=>b.onclick=()=>{
-    const v=Math.max(5,Math.min(100,WT()+ +b.dataset.wt)); S.wt={v,t:Date.now()}; const r=dayRec(); r.wt=v;
+  const applyWT=nv=>{
+    const v=Math.max(5,Math.min(100,nv)); S.wt={v,t:Date.now()}; const r=dayRec(); r.wt=v;
     const keep=(r.plan.ws||[]).filter(x=>{ const w=S.w[qk(x.sid,x.id)]; return w&&w.dt&&dayKey(new Date(w.dt))===dayKey(); });
     r.plan.ws=pickQs(scores, r.plan.read, keep); r.plan.w=r.plan.ws[0]||null; r.t=Date.now(); DIRTY.add("_me"); save();
-    const y=scrollY; todayPage().then(()=>scrollTo(0,y)); });
+    const y=scrollY; todayPage().then(()=>scrollTo(0,y)); };
+  app.querySelectorAll("[data-wt]").forEach(b=>b.onclick=()=>applyWT(WT()+ +b.dataset.wt));
+  app.querySelectorAll("[data-setwt]").forEach(b=>b.onclick=()=>applyWT(+b.dataset.setwt));
+  app.querySelectorAll("[data-gadd]").forEach(b=>b.onclick=()=>goalBox());
+  app.querySelectorAll("[data-ge]").forEach(b=>b.onclick=()=>goalBox(b.dataset.ge));
   $("#bkp").onclick=backupBox; { const sb=$("#syncb"); if (sb) sb.onclick=syncBox; }
   timerTick(); akPanel();
 }
@@ -652,7 +675,7 @@ function backupBox(){
     const ids=new Set([...DB.subjects.map(s=>s.id)]);
     for (const sid of ids){ const p=sid+":", pick=x=>Object.fromEntries(Object.entries(B.S[x]||{}).filter(([k])=>k.startsWith(p)));
       mergeIn(sid,{q:pick("q"),w:pick("w"),fc:pick("fc"),p1:(B.S.p1||{})[sid]||null,rs:0}); DIRTY.add(sid); }
-    mergeIn("_me",{day:B.S.day||{}}); DIRTY.add("_me");
+    mergeIn("_me",{day:B.S.day||{}, goals:B.S.goals||[], accFrom:B.S.accFrom||null}); DIRTY.add("_me");
     save(); m.remove(); toast("restored"); route();
   };
 }
@@ -771,10 +794,10 @@ function drawQ(){
   const tag=`<div class="row"><span class="tag acc">${esc(it.s||u.code)}</span><span class="tag">${esc(sub?sub.title:u.name)}</span>${it.m?`<span class="tag">${it.m} marks</span>`:""}</div>`;
   const ctx = it.ctx?`<div class="ctx">${fmt(it.ctx)}</div>`:"";
   if (it.kind==="calc"){
-    app.innerHTML=`${quizHead()}<div class="card">${tag}${ctx}<div class="qtext">${fmt(it.q)}</div>
+    app.innerHTML=`${quizHead()}<div class="card">${tag}${ctx}<div class="qtext">${fmt(it.q)}</div><div id="tch" class="tch"></div>
       <div class="calcin"><input class="in" id="in" inputmode="decimal" placeholder="Your answer" autocomplete="off">${it.u?`<span class="unitlbl">${esc(it.u)}</span>`:""}</div>
       <div id="fb"></div><div class="actions"><span class="hint">Work it out on paper, then type the final number.</span><span class="row"><button class="btn ghost" id="skip">Show answer</button><button class="btn" id="sub">Check</button></span></div></div>`;
-    bindQuit();
+    bindQuit(); termChips($("#tch"), plain(it.q)+" "+plain(it.ctx||""), S.subj);
     const inp=$("#in"); inp.focus();
     inp.onkeydown=e=>{ if(e.key==="Enter") $("#sub")&&$("#sub").click(); };
     $("#sub").onclick=()=>{ const v=parseFloat(inp.value.replace(/[,£$€%\s]/g,"")); if(isNaN(v)) return inp.focus(); calcAnswer(it,v); };
@@ -783,10 +806,10 @@ function drawQ(){
   }
   const order = it.keep ? it.o.map((_,k)=>k) : shuffle(it.o.map((_,k)=>k));
   R.order=order;
-  app.innerHTML=`${quizHead()}<div class="card">${tag}${ctx}<div class="qtext">${fmt(it.q)}</div>
+  app.innerHTML=`${quizHead()}<div class="card">${tag}${ctx}<div class="qtext">${fmt(it.q)}</div><div id="tch" class="tch"></div>
     <div class="opts">${order.map((k,ix)=>`<button class="opt" data-k="${k}"><span class="k">${L[ix]}</span><span>${fmt(it.o[k])}</span></button>`).join("")}</div>
     <div id="fb"></div><div class="actions"><span class="hint">Tip: keys A–D, Enter for next</span><button class="btn" id="nx" style="display:none">${R.i+1<R.items.length?"Next →":"See results →"}</button></div></div>`;
-  bindQuit();
+  bindQuit(); termChips($("#tch"), plain(it.q)+" "+plain(it.ctx||"")+" "+it.o.map(plain).join(" "), S.subj);
   app.querySelectorAll(".opt").forEach(b=>b.onclick=()=>mcqAnswer(+b.dataset.k));
   $("#nx").onclick=nextQ;
   document.onkeydown=e=>{ if(!R||R.items[R.i]!==it) return; const ix=L.indexOf(e.key.toUpperCase()); if(ix>=0&&ix<order.length&&!R.locked) mcqAnswer(order[ix]); else if(e.key==="Enter"&&R.locked) nextQ(); };
@@ -1110,7 +1133,7 @@ Question: ${plain(x.q.q).slice(0,300)}
 Missed: ${(x.r.miss||[]).map(i=>plain((x.q.ms||[])[i]||"")).filter(Boolean).join(" | ")||"(nothing listed)"}
 Answer: ${String(x.r.ans).slice(0,700)}`).join("\n\n")}
 
-Find the habits that cost them marks across several answers (not one-off content gaps). Return: patterns = up to 3 items, each h = a short name for the habit (max 6 words) and d = one or two sentences saying what they do and exactly what to do instead; focus = one sentence: the single thing to work on this week.`;
+${goalsText()?`Their goals: ${goalsText()}. Mention a goal only if a habit directly affects it.\n\n`:""}Find the habits that cost them marks across several answers (not one-off content gaps). Return: patterns = up to 3 items, each h = a short name for the habit (max 6 words) and d = one or two sentences saying what they do and exactly what to do instead; focus = one sentence: the single thing to work on this week.`;
   try { const o=await aiCall("You are an experienced IB examiner coaching one student. Be specific and blunt, speak to them as \"you\", no praise padding.", user,
       {patterns:{type:"array",items:{type:"object",properties:{h:{type:"string"},d:{type:"string"}},required:["h","d"],additionalProperties:false}}, focus:{type:"string"}}, 3000);
     S.coach={t:Date.now(), n:items.length, p:(o.patterns||[]).slice(0,3), f:o.focus||""}; DIRTY.add("_me"); save(); return true; }
@@ -1158,10 +1181,11 @@ function writtenQ(q, list, label, back){
   app.innerHTML=`<button class="back" id="bk">← ${esc(label)} written questions</button>
    <div class="card" style="margin-top:8px"><div class="row"><span class="tag acc">${esc(q.s||"")}</span><span class="tag">${q.m} marks</span>${q.ai?`<span class="tag">AI-written</span>`:""}${q.ct?`<span class="tag">${esc(q.ct)}</span>`:""}</div>
    ${q.ctx?`<div class="ctx">${q.ctxTitle?`<b>${esc(q.ctxTitle)}</b>`:""}${q.ctxHtml?q.ctx:fmt(q.ctx)}</div>`:(q.ctxTitle?`<div class="ctx"><b>${esc(q.ctxTitle)}</b></div>`:"")}
-   <div class="qtext">${fmt(q.q)} <span class="mark">[${q.m}]</span></div>
+   <div class="qtext">${fmt(q.q)} <span class="mark">[${q.m}]</span></div><div id="tch" class="tch"></div>
    <textarea class="ans" id="ta" placeholder="Write your answer. Aim for ${q.m} clear, separate points…">${esc(prev&&prev.ans||"")}</textarea>
    <div class="hint" id="wc"></div><div id="fb"></div>
    <div class="actions"><span class="hint">${prev&&prev.n?`Best so far: ${prev.best}/${q.m}`:""}</span><span class="row"><button class="btn ghost" id="sub">mark it myself</button><button class="btn" id="ai">AI mark</button></span></div></div>`;
+  termChips($("#tch"), plain(q.q)+" "+plain(q.ctx||""), sid);
   const ta=$("#ta"), wc=()=>{ const n=ta.value.trim().split(/\s+/).filter(Boolean).length; $("#wc").textContent=plural(n,"word")+(n>q.m*35?` · that's long for ${q.m} marks`:""); };
   ta.oninput=()=>{ wc(); S.w[key]={...(S.w[key]||{best:0}),ans:ta.value,t:Date.now()}; save(); }; wc();
   $("#bk").onclick=()=>go(listHash);
@@ -1228,9 +1252,11 @@ function writtenQ(q, list, label, back){
   }
   function finish(got, miss, auto){
     const r=S.w[key]||{best:0};
-    if (saved){ S.w[key]={...r,t:Date.now(),ans:ta.value,best:Math.max(saved.best,got),last:got,miss}; save(); }   // correcting this page's attempt
+    // a question already saved TODAY (this page or one opened earlier) is corrected, never counted twice: r.pb = best before that attempt
+    if (!saved && r.n && r.dt && dayKey(new Date(r.dt))===dayKey()) saved={best:r.pb!=null?r.pb:(r.last>=r.best?0:r.best)};
+    if (saved){ accLog(sid, q.unit, {wg:got-(r.last||0)}); S.w[key]={...r,t:Date.now(),ans:ta.value,best:Math.max(saved.best,got),last:got,miss}; save(); }   // correcting this attempt
     else { saved={best:r.best||0};
-      S.w[key]={...r,t:Date.now(),dt:Date.now(),ans:ta.value,best:Math.max(r.best||0,got),last:got,n:(r.n||0)+1,miss}; save(); bump("w"); bump("wm", q.m); }
+      S.w[key]={...r,t:Date.now(),dt:Date.now(),ans:ta.value,best:Math.max(r.best||0,got),last:got,n:(r.n||0)+1,miss,pb:r.best||0}; save(); bump("w"); bump("wm", q.m); accLog(sid, q.unit, {wm:q.m, wg:got}); }
     if (!auto) app.querySelectorAll(".msi").forEach(b=>b.disabled=true);
     const nx=suggestNext(list, q), d=dayRec(), left=WT()-(d.wm||0), ws=(d.plan&&d.plan.ws||[]).map(planQ).filter(Boolean);
     const plan=ws.find(Q=>{ const x=S.w[qk(Q.sid,Q.id)]; return !(x&&x.dt&&dayKey(new Date(x.dt))===dayKey()); });
@@ -1340,6 +1366,280 @@ function p1Page(){
     setTimeout(()=>{ const ds=app.querySelectorAll(".p1q"); ds[ds.length-1].scrollIntoView({behavior:"smooth"}); },30); };
   scrollTo(0,0);
 }
+
+/* ================= accuracy trend, goals and term search (added 19 Dec 2026) ================= */
+const MON=["jan","feb","mar","apr","may","jun","jul","aug","sep","oct","nov","dec"];
+const dFmt=k=>{ const [,m,d]=k.split("-"); return (+d)+" "+MON[m-1]; };
+const dAdd=(k,n)=>{ const [y,m,d]=k.split("-").map(Number); return dayKey(new Date(y,m-1,d+n)); };
+const dDiff=(a,b)=>Math.round((new Date(b+"T12:00:00")-new Date(a+"T12:00:00"))/864e5);   // whole days from a to b
+const subjName=sid=>(DB.subjects.find(s=>s.id===sid)||{}).name||sid;
+const subjShort=s=>s.id==="psychology"?"psych":s.id;
+
+/* per day -> {q,qc,wm,wg,est,u:{"sid:unit":[q,qc,wm,wg]}}. From 19 Dec on it comes from the log (d.acc). Before that the app only kept each
+   question's LATEST attempt, so those days are estimated from that (est:1, drawn hollow) and are rough. */
+function accByDay(sid){
+  const out={}, from=S.accFrom||"9999-12-31";
+  const add=(k,uk,a,est)=>{ const o=out[k]=out[k]||{q:0,qc:0,wm:0,wg:0,est:0,u:{}}, x=o.u[uk]=o.u[uk]||[0,0,0,0];
+    ["q","qc","wm","wg"].forEach((f,i)=>{ o[f]+=a[i]||0; x[i]+=a[i]||0; }); if (est) o.est=1; };
+  for (const [k,d] of Object.entries(S.day||{})){ if (k<from||!d.acc) continue;
+    for (const [uk,a] of Object.entries(d.acc)) if (!sid||uk.startsWith(sid+":")) add(k,uk,a,false); }
+  const QU={};
+  for (const s of DB.subjects){ const sb=DB.subj[s.id]; if (sb) for (const u of sb.units) for (const q of practiceItems(u)) QU[s.id+":"+q.id]=s.id+":"+u.file; }
+  for (const [key,r] of Object.entries(S.q||{})){ if (!r||!r.t||!r.n) continue;
+    const day=dayKey(new Date(r.t)); if (day>=from) continue; const uk=QU[key]; if (!uk||(sid&&!uk.startsWith(sid+":"))) continue;
+    add(day,uk,[1,r.last?1:0,0,0],true); }
+  for (const [key,r] of Object.entries(S.w||{})){ if (!r||!r.dt||!r.n) continue;
+    const day=dayKey(new Date(r.dt)); if (day>=from) continue; const i=key.indexOf(":"), s=key.slice(0,i); if (sid&&s!==sid) continue;
+    const f=findQ(s,key.slice(i+1)); if (!f||!f.q.m) continue;
+    add(day,s+":"+f.u.file,[0,0,f.q.m,Math.min(f.q.m,Math.max(0,r.last??r.best??0))],true); }
+  return out;
+}
+const accPair=(o,kind)=>!o?[0,0]:kind==="quiz"?[o.qc,o.q]:kind==="written"?[o.wg,o.wm]:[o.qc+o.wg,o.q+o.wm];   // [got, tried]; a quiz answer counts as 1 mark
+function accSum(by,kind,from,len){ let A=0,B=0,est=0; for (let i=0;i<len;i++){ const o=by[dAdd(from,i)], [a,b]=accPair(o,kind); A+=a; B+=b; if (b&&o.est) est=1; } return [A,B,est]; }
+function accChart(by,kind,start,n,o={}){
+  const mini=!!o.mini, W=mini?220:640, H=mini?46:220, pl=mini?3:32, pr=mini?3:8, pt=6, vh=mini?0:30, lh=mini?0:16, ph=H-pt-vh-lh-(mini?3:6);
+  const days=[...Array(n+6)].map((_,i)=>{ const k=dAdd(start,i-6), x=by[k], [a,b]=accPair(x,kind); return {k,a,b,est:!!(x&&x.est)}; });
+  const X=i=>pl+(n<2?(W-pl-pr)/2:i*(W-pl-pr)/(n-1)), Y=p=>pt+(1-p/100)*ph;
+  let maxb=1; for (let i=6;i<n+6;i++) maxb=Math.max(maxb,days[i].b);
+  let dots="", bars="", pts=[];
+  for (let i=0;i<n;i++){ const j=i+6, d=days[j]; let A=0,B=0; for (let t=j-6;t<=j;t++){ A+=days[t].a; B+=days[t].b; }
+    if (B>0) pts.push([X(i),Y(A/B*100),B]);
+    if (d.b>0){ if (!mini) dots+=`<circle cx="${X(i).toFixed(1)}" cy="${Y(d.a/d.b*100).toFixed(1)}" r="2.6" class="${d.est?"est":""}"><title>${dFmt(d.k)}: ${d.a}/${d.b}</title></circle>`;
+      if (!mini){ const h=Math.max(2,d.b/maxb*(vh-4)); bars+=`<rect class="bar ${d.est?"est":""}" x="${(X(i)-2).toFixed(1)}" y="${(pt+ph+6+vh-4-h).toFixed(1)}" width="4" height="${h.toFixed(1)}" rx="1"/>`; } } }
+  const grid=mini?"":[0,25,50,75,100].map(p=>`<line class="gl" x1="${pl}" x2="${W-pr}" y1="${Y(p).toFixed(1)}" y2="${Y(p).toFixed(1)}"/><text x="${pl-5}" y="${(Y(p)+3).toFixed(1)}" text-anchor="end">${p}</text>`).join("");
+  const tg=(o.goals||[]).map(g=>`<line class="tg" x1="${pl}" x2="${W-pr}" y1="${Y(g.target).toFixed(1)}" y2="${Y(g.target).toFixed(1)}"/><text class="tgt" x="${W-pr}" y="${(Y(g.target)-3).toFixed(1)}" text-anchor="end">${esc(g.name)} ${g.target}%</text>`).join("");
+  { const g=pts.filter(p=>p[2]>=3); if (g.length>1) pts=g; }   // thin weeks (1-2 answers) make the average jump about: leave them out when there is enough else
+  const path=pts.length>1?`<path class="ln" d="${pts.map((p,i)=>(i?"L":"M")+p[0].toFixed(1)+" "+p[1].toFixed(1)).join(" ")}"/>`:(pts.length?`<circle class="one" cx="${pts[0][0].toFixed(1)}" cy="${pts[0][1].toFixed(1)}" r="3.5"/>`:"");
+  const lab=mini?"":`<text x="${pl}" y="${H-3}">${dFmt(start)}</text><text x="${(W+pl)/2}" y="${H-3}" text-anchor="middle">${dFmt(dAdd(start,Math.floor((n-1)/2)))}</text><text x="${W-pr}" y="${H-3}" text-anchor="end">${dFmt(dAdd(start,n-1))}</text>`;
+  return `<svg class="acch ${mini?"mini":""}" viewBox="0 0 ${W} ${H}" role="img" aria-label="accuracy over time">${grid}${tg}${bars}${dots}${path}${lab}</svg>`;
+}
+
+/* ---------- goals: a target by a date (accuracy, exam marks answered, or textbook sections read) ---------- */
+const GM={acc:"accuracy", marks:"exam marks answered", read:"textbook sections read"};
+const GDEF={acc:[80,"target accuracy %, over the last 14 days"], marks:[300,"exam marks to answer before the date"], read:[30,"textbook sections to have read"]};
+const goalsLive=()=>(S.goals||[]).filter(g=>!g.del).sort((a,b)=>a.date.localeCompare(b.date));
+function goalVal(g){
+  const today=dayKey();
+  if (g.m==="acc"){ const by=accByDay(g.sid), [A,B]=accSum(by,"all",dAdd(today,-13),14); return B>=10?Math.round(A/B*100):null; }
+  if (g.m==="read"){ let n=0; for (const s of DB.subjects){ if (g.sid&&s.id!==g.sid) continue; const sb=DB.subj[s.id]; if (!sb||!sb.reading) continue;
+      for (const u of sb.units) for (const it of readList(u,s.id)) if (rdVal(it)>=2) n++; } return n; }
+  let n=0; const by=g.sid?accByDay(g.sid):null;
+  for (let k=g.from;k<=today;k=dAdd(k,1)){ if (g.sid){ const o=by[k]; if (o&&!o.est) n+=o.wm; } else n+=(S.day&&S.day[k]&&S.day[k].wm)||0; }
+  return n;
+}
+function goalState(g){
+  const cur=goalVal(g), today=dayKey(), left=dDiff(today,g.date), tot=Math.max(1,dDiff(g.from,g.date)), el=Math.max(0,Math.min(tot,dDiff(g.from,today)));
+  const o={g,cur,left,frac:0,hit:false,pace:"",txt:"",need:null};
+  if (cur==null){ o.txt="needs 10+ answers in the last 14 days"; return o; }
+  o.frac=Math.max(0,Math.min(1,cur/g.target)); o.hit=cur>=g.target;
+  if (g.m==="acc"){ const exp=g.v0!=null?g.v0+(g.target-g.v0)*el/tot:null;
+    if (!o.hit&&exp!=null) o.pace=cur<exp-1?"behind":"on";
+    o.txt=o.hit?"reached":`${cur}% now, ${g.target-cur} pts to go${left>7?` (~${((g.target-cur)/(left/7)).toFixed(1)} a week)`:""}`; }
+  else { const rem=Math.max(0,g.target-cur); if (!o.hit) o.pace=cur<g.target*el/tot-.5?"behind":"on"; o.need=left>0?rem/left:null;
+    o.txt=o.hit?"reached":g.m==="read"?`${cur}/${g.target}${left>0?`, ${(rem/Math.max(1,left/7)).toFixed(1)} a week`:""}`:`${cur}/${g.target}${left>0?`, ${Math.ceil(rem/left)} a day`:""}`; }
+  return o;
+}
+function goalRow(o,edit){
+  const g=o.g, when=o.left<0?"passed":o.left===0?"today":plural(o.left,"day")+" left";
+  return `<div class="goal ${o.hit?"hit":o.pace==="behind"?"late":""}"><div class="gh"><b>${esc(g.name)}</b><span>${when} · ${esc(dFmt(g.date))}</span></div>
+    <div class="gbar"><i style="width:${Math.round(o.frac*100)}%"></i></div>
+    <p class="small mute gt">${esc(GM[g.m])}${g.sid?" · "+esc(subjName(g.sid)):""} · target ${g.target}${g.m==="acc"?"%":""} · ${esc(o.txt)}${o.pace==="behind"?` · <span style="color:var(--bad)">behind pace</span>`:o.pace==="on"?" · on pace":""}${edit?` · <button class="linkb" data-ge="${esc(g.id)}">edit</button>`:""}</p></div>`;
+}
+/* feeds the daily coach: weak topics of a subject whose accuracy goal is behind count 25% more, so they surface in the plan sooner */
+function goalBoost(){
+  const b={}; for (const g of goalsLive()){ if (g.m!=="acc"||!g.sid||dDiff(dayKey(),g.date)<0) continue;
+    const o=goalState(g); if (!o.hit&&o.pace!=="on") b[g.sid]=1.25; } return b;
+}
+const goalsText=()=>goalsLive().filter(g=>dDiff(dayKey(),g.date)>=0).slice(0,3).map(g=>{ const o=goalState(g); return `"${g.name}" in ${plural(o.left,"day")}: ${GM[g.m]}${g.sid?" ("+subjName(g.sid)+")":""}, target ${g.target}${g.m==="acc"?"%":""}, now ${o.cur==null?"unknown":o.cur}${o.pace==="behind"?", behind pace":""}`; }).join("; ");
+function goalReadPick(g, scores){
+  const w=scores.find(x=>x.rd&&rdVal(x.rd)<2&&(!g.sid||x.sid===g.sid)); if (w) return {sid:w.sid,file:w.u.file,title:w.title};
+  for (const s of DB.subjects){ if (g.sid&&s.id!==g.sid) continue; const sb=DB.subj[s.id]; if (!sb||!sb.reading) continue;
+    for (const u of sb.units){ const it=readList(u,s.id).find(x=>rdVal(x)<2); if (it) return {sid:s.id,file:u.file,title:it.t}; } }
+  return null;
+}
+function goalBox(id){
+  const g0=id&&(S.goals||[]).find(x=>x.id===id), g=g0||{name:"",date:"",m:"acc",target:80,sid:""};
+  const m=document.createElement("div"); m.className="modal";
+  m.innerHTML=`<div class="card"><h2>${g0?"edit goal":"new goal"}</h2><div class="gform">
+    <label>name<input class="in" id="gn" list="gnames" value="${esc(g.name)}" placeholder="e.g. Mocks" autocomplete="off"><datalist id="gnames"><option value="Mocks"><option value="Final exams"></datalist></label>
+    <label>date<input class="in" id="gd" type="date" value="${esc(g.date)}"></label>
+    <label>measure<select class="in" id="gm">${Object.entries(GM).map(([k,v])=>`<option value="${k}" ${g.m===k?"selected":""}>${v}</option>`).join("")}</select></label>
+    <label>subject<select class="in" id="gsj"><option value="">all subjects</option>${DB.subjects.map(s=>`<option value="${s.id}" ${g.sid===s.id?"selected":""}>${esc(s.name)}</option>`).join("")}</select></label>
+    <label><span id="gtl">${GDEF[g.m][1]}</span><input class="in" id="gt" type="number" min="1" value="${g.target}"></label></div>
+    <div class="row" style="justify-content:space-between;margin-top:14px"><button class="btn ghost sm" data-n>cancel</button><span class="row">${g0?`<button class="btn ghost sm" data-d>delete</button>`:""}<button class="btn sm" data-y>save</button></span></div></div>`;
+  document.body.appendChild(m);
+  const gm=m.querySelector("#gm"); gm.onchange=()=>{ m.querySelector("#gtl").textContent=GDEF[gm.value][1]; if (!g0) m.querySelector("#gt").value=GDEF[gm.value][0]; };
+  m.querySelector("[data-n]").onclick=()=>m.remove();
+  const del=m.querySelector("[data-d]"); if (del) del.onclick=()=>{ g0.del=1; g0.t=Date.now(); DIRTY.add("_me"); save(); m.remove(); route(); };
+  m.querySelector("[data-y]").onclick=()=>{
+    const name=m.querySelector("#gn").value.trim()||"Goal", date=m.querySelector("#gd").value, mm=gm.value, sid=m.querySelector("#gsj").value;
+    let target=+m.querySelector("#gt").value; if (!date) return toast("pick a date"); if (!(target>0)) return toast("enter a target");
+    if (mm==="acc") target=Math.min(100,target);
+    S.goals=S.goals||[];
+    if (g0){ const redo=mm!==g0.m||sid!==g0.sid; Object.assign(g0,{name,date,m:mm,sid,target,t:Date.now()}); if (redo) g0.v0=mm==="acc"?goalVal(g0):null; }
+    else { const r={id:"g"+Date.now().toString(36),name,date,m:mm,sid,target,from:dayKey(),t:Date.now()}; r.v0=mm==="acc"?goalVal(r):null; S.goals.push(r); }
+    DIRTY.add("_me"); save(); m.remove(); route();
+  };
+}
+function goalsPanel(){   // the small panel on Today
+  const today=dayKey(), by=accByDay(""), start=dAdd(today,-29), [A,B,est]=accSum(by,"all",start,30), [PA,PB]=accSum(by,"all",dAdd(start,-30),30);
+  const pct=B?Math.round(A/B*100):null, pp=PB?Math.round(PA/PB*100):null;
+  const st=goalsLive().filter(g=>dDiff(today,g.date)>=-3).slice(0,3).map(goalState);
+  const need=Math.max(0,...st.filter(o=>o.g.m==="marks"&&!o.hit&&o.need).map(o=>Math.ceil(o.need))), nv=Math.min(100,Math.ceil(need/5)*5);
+  return `<div class="accrow"><div><p class="lab">accuracy · last 30 days</p><b class="accbig">${pct==null?"–":(est?"~":"")+pct+"%"}</b>${pct!=null&&pp!=null?`<span class="small mute"> ${pct>=pp?"▲":"▼"} ${Math.abs(pct-pp)} vs before</span>`:""}</div>${B?accChart(by,"all",start,30,{mini:true}):""}</div>
+    ${st.map(o=>goalRow(o,true)).join("")}
+    ${need>WT()?`<button class="btn sm ghost" style="margin-top:8px" data-setwt="${nv}">raise exam marks to ${nv} a day to hit your goal</button>`:""}
+    <p class="small" style="margin:10px 0 0"><button class="linkb" data-gadd="1">${st.length?"add a goal":"set a goal (mocks, final exams…)"}</button></p>`;
+}
+async function statsPage(){
+  setSubjectTheme(""); $("#where").textContent="accuracy";
+  await Promise.all(DB.subjects.map(s=>loadSubject(s.id).catch(()=>null)));
+  const V=STV, by=accByDay(V.sid), today=dayKey();
+  let n=V.range; if (!n){ const ks=Object.keys(by).sort(); n=Math.min(365,Math.max(30,ks.length?dDiff(ks[0],today)+1:30)); }
+  const start=dAdd(today,-(n-1)), [A,B,est]=accSum(by,V.kind,start,n), [PA,PB]=accSum(by,V.kind,dAdd(start,-n),n);
+  const pct=B?Math.round(A/B*100):null, pp=PB?Math.round(PA/PB*100):null, unitWord=V.kind==="quiz"?"answers":"marks";
+  const gl=goalsLive().filter(g=>g.m==="acc"&&(!V.sid||!g.sid||g.sid===V.sid));
+  const seg=(g,opts)=>`<div class="seg" data-g="${g}">${opts.map(([v,l])=>`<button data-v="${v}" class="${String(V[g])===String(v)?"on":""}">${l}</button>`).join("")}</div>`;
+  // by unit
+  const agg=(from,len)=>{ const m={}; for (let i=0;i<len;i++){ const o=by[dAdd(from,i)]; if (!o) continue;
+      for (const [uk,a] of Object.entries(o.u)){ const [x,y]=V.kind==="quiz"?[a[1],a[0]]:V.kind==="written"?[a[3],a[2]]:[a[1]+a[3],a[0]+a[2]]; const t=m[uk]=m[uk]||[0,0]; t[0]+=x; t[1]+=y; } } return m; };
+  const cur=agg(start,n), prev=agg(dAdd(start,-n),n);
+  const rows=Object.entries(cur).filter(([,a])=>a[1]>0).map(([uk,a])=>{ const [sid,file]=[uk.slice(0,uk.indexOf(":")),uk.slice(uk.indexOf(":")+1)], u=findUnit(sid,file), p=prev[uk];
+    return {sid,file,name:u?u.name:file,pct:Math.round(a[0]/a[1]*100),b:a[1],d:p&&p[1]>=5?Math.round(a[0]/a[1]*100)-Math.round(p[0]/p[1]*100):null}; })
+    .sort((a,b)=>(a.b>=5?0:1)-(b.b>=5?0:1)||a.pct-b.pct);
+  const col=p=>p>=75?"var(--ok)":p>=50?"var(--warn)":"var(--bad)";
+  app.innerHTML=`<button class="back" id="bk">← today</button>
+   <header class="th"><h1>accuracy</h1><span class="date">${pct==null?"–":(est?"~":"")+pct+"%"}</span></header>
+   <div class="sctl">${seg("sid",[["","all"],...DB.subjects.map(s=>[s.id,subjShort(s)])])}${seg("range",[[30,"30 days"],[90,"90 days"],[0,"all"]])}${seg("kind",[["all","everything"],["quiz","quizzes"],["written","exam questions"]])}</div>
+   <div class="panel" style="margin-top:12px">
+    <p class="small" style="margin:0 0 8px">${B?`<b>${pct}%</b> over ${n} days · ${B} ${unitWord}${pp!=null?` · ${pct>=pp?"▲":"▼"} ${Math.abs(pct-pp)} pts vs the ${n} days before`:""}`:`no ${unitWord} recorded in this range yet`}</p>
+    ${accChart(by,V.kind,start,n,{goals:gl})}
+    <p class="small mute" style="margin:6px 0 0">line = 7-day average · dots = each day · bars = how much you did${est?` · hollow = estimated: before ${esc(dFmt(S.accFrom||today))} only your latest attempt at each question was saved`:""}</p>
+   </div>
+   <h2 class="sech">goals <button class="linkb" data-gadd="1">add a goal</button></h2>
+   <div class="panel">${goalsLive().length?goalsLive().map(g=>goalRow(goalState(g),true)).join(""):`<span class="mute small">set a target by a date, e.g. 80% accuracy by your mocks. The daily plan leans towards what you're behind on.</span>`}</div>
+   <h2 class="sech">by unit</h2>
+   <div class="panel">${rows.length?rows.map(r=>`<button class="wrow" data-go="#/${r.sid}/u/${r.file}"><i style="background:${(DB.subjects.find(s=>s.id===r.sid)||{}).color||"#888"}"></i><span>${esc(r.name)}</span><em style="color:${col(r.pct)}">${r.pct}% · ${r.b} ${unitWord==="answers"?"qs":"marks"}${r.d!=null?` · ${r.d>=0?"▲":"▼"}${Math.abs(r.d)}`:""}</em></button>`).join(""):`<span class="mute small">nothing yet: do a quiz or an exam question</span>`}</div>`;
+  $("#bk").onclick=()=>go("#/today"); bindGo(app);
+  app.querySelectorAll(".seg").forEach(sg=>sg.querySelectorAll("button").forEach(b=>b.onclick=()=>{ V[sg.dataset.g]=sg.dataset.g==="range"?+b.dataset.v:b.dataset.v; statsPage(); }));
+  app.querySelectorAll("[data-gadd]").forEach(b=>b.onclick=()=>goalBox());
+  app.querySelectorAll("[data-ge]").forEach(b=>b.onclick=()=>goalBox(b.dataset.ge));
+  scrollTo(0,0);
+}
+let STV={range:30, sid:"", kind:"all"};
+
+/* ---------- term search: any term from your notes and glossaries -> the topic it lives in ---------- */
+/* Index = every subtopic key term + every glossary term (placed in the subtopic whose notes use it most) + every subtopic title.
+   Matching ignores case, plurals, -ise/-ize and -our/-or spellings, and forgives one or two typos; a few abbreviations are synonyms. */
+const TSYN=[["idiographic","ideographic"],["body mass index","bmi"],["rate of perceived exertion","rpe"],["maximal oxygen uptake","vo2 max","vo2max"],
+  ["key performance indicator","kpi"],["return on investment","roi"],["average rate of return","arr"],["swot analysis","swot"],["human resource","hr"],["central nervous system","cns"]];
+function stem(w){ if (w.length<4) return w; w=w.replace(/ies$/,"y").replace(/(s|x|ch|sh)es$/,"$1"); return /(ss|us|is)$/.test(w)?w:w.replace(/s$/,""); }
+const tnorm=s=>String(s??"").toLowerCase().normalize("NFKD").replace(/[\u0300-\u036f]/g,"").replace(/[^a-z0-9]+/g," ").trim().split(" ").filter(Boolean)
+  .map(w=>stem(w.replace(/z/g,"s").replace(/our(s?)$/,"or$1"))).join(" ");
+const TSYN_N=TSYN.map(g=>g.map(tnorm));
+const synOf=n=>{ const g=TSYN_N.find(x=>x.includes(n)); return g?g.filter(x=>x!==n):[]; };
+function lev(a,b,max){ if (Math.abs(a.length-b.length)>max) return max+1; let p=[...Array(b.length+1).keys()];
+  for (let i=1;i<=a.length;i++){ const c=[i]; let lo=i; for (let j=1;j<=b.length;j++){ c[j]=Math.min(p[j]+1,c[j-1]+1,p[j-1]+(a[i-1]===b[j-1]?0:1)); lo=Math.min(lo,c[j]); } if (lo>max) return max+1; p=c; } return p[b.length]; }
+function flatText(x,key){
+  if (x==null) return ""; if (typeof x==="string") return (key==="img"||x.startsWith("data:"))?"":x+" ";
+  if (Array.isArray(x)) return x.map(v=>flatText(v)).join(" ");
+  if (typeof x==="object") return Object.entries(x).map(([k,v])=>(k==="img"||k==="source")?"":flatText(v,k)).join(" "); return "";
+}
+let IXP=null;
+function termIndex(){
+  return IXP=IXP||(async()=>{
+    await Promise.all(DB.subjects.map(s=>loadSubject(s.id).catch(()=>null)));
+    const entries=[], subs=[], seen=new Set();
+    const mk=(sid,u,sub,t,d,kind)=>{ const n=tnorm(String(t).replace(/\([^)]*\)/g," ")); if (!n) return; const k=sid+"|"+u.file+"|"+sub+"|"+n; if (seen.has(k)) return; seen.add(k);
+      const ab=[...String(t).matchAll(/\(([A-Za-z0-9 ]{2,8})\)/g)].map(m=>tnorm(m[1]));
+      entries.push({t:String(t).replace(/\s*\([^)]*\)\s*$/,"").trim()||String(t),d:plain(d||""),sid,u,sub,kind,n:tnorm(String(t).replace(/\([^)]*\)/g," ")),al:[...ab,...synOf(n)],get dn(){ const v=tnorm(this.d); Object.defineProperty(this,"dn",{value:v}); return v; }}); };
+    for (const s of DB.subjects){ const sb=DB.subj[s.id]; if (!sb) continue;
+      for (const u of sb.units){
+        // "X.0 Unit overview" is a dump of the unit's key terms: those terms (and the glossary) are placed in the real subtopic whose notes use them most
+        const all=(u.subtopics||[]).map(st=>({sid:s.id,u,sub:st.id,title:st.title,st,txt:" "+tnorm(flatText(st))+" ",tt:" "+tnorm(st.title)+" ",ov:/\.0$/.test(st.id||"")}));
+        const us=all.filter(o=>!o.ov); subs.push(...us);
+        const home=a=>{ const n=" "+tnorm(String(a).replace(/\([^)]*\)/g," "))+" "; let best=null, bs=0;
+          for (const o of us){ const c=o.txt.split(n).length-1+(o.tt.includes(n)?3:0); if (c>bs){ bs=c; best=o; } } return best; };
+        for (const o of all){ const st=o.st;
+          if (!o.ov) mk(s.id,u,st.id,(st.id?st.id+" ":"")+st.title,plain(st.intro||""),"topic");
+          (st.terms||[]).forEach(t=>{ const a=Array.isArray(t)?t:(t&&t.value)||[]; if (!a[0]) return; const h=o.ov?home(a[0]):null; mk(s.id,u,h?h.sub:st.id,a[0],a[1],"term"); }); }
+        (u.glossary||[]).forEach(([a,b])=>{ if (/:/.test(a)) return;   // "Simply Psychology: Nomothetic-Idiographic Debate" is a reading-list entry, not a term
+          const h=home(a); mk(s.id,u,h?h.sub:"",a,b,"glossary"); });
+      } }
+    entries.forEach(e=>{ e.words=e.n.split(" "); });
+    return {entries, subs, chips:entries.filter(e=>e.kind!=="topic").sort((a,b)=>b.n.length-a.n.length)};
+  })();
+}
+function termSearch(q, IX){
+  const nq=tnorm(q); if (nq.length<2) return {hits:[],more:[]};
+  const qs=[nq,...synOf(nq)], qw=nq.split(" "), best=new Map();
+  for (const e of IX.entries){
+    let s=0; const names=[e.n,...e.al];
+    for (const x of qs){
+      let v=0;
+      if (names.includes(x)) v=100;
+      else if (x.length>=3&&names.some(n=>n.startsWith(x))) v=82;
+      else if (e.words.includes(x)) v=72;
+      else if (x.length>=3&&e.n.includes(x)) v=62;
+      else if (e.n.length>=5&&x.includes(e.n)) v=58;
+      else if (qw.length>1&&qw.every(w=>e.n.includes(w))) v=60;
+      else if (x.length>=3&&e.dn.includes(x)) v=30;
+      else if (x.length>=5&&qw.length===1){ const lim=x.length>=12?2:1; if (e.words.some(w=>w.length>=4&&lev(w,x,lim)<=lim)) v=48; }
+      s=Math.max(s,v); }
+    if (!s) continue; if (e.kind==="topic") s-=6;
+    const k=e.sid+"|"+e.u.file+"|"+e.n; const o=best.get(k);   // same term twice in a unit (key term + glossary): keep the one with a subtopic
+    if (!o||s>o.s||(s===o.s&&!o.e.sub&&e.sub)) best.set(k,{e,s}); }
+  let hits=[...best.values()].sort((a,b)=>b.s-a.s||a.e.n.length-b.e.n.length);
+  if (hits.length&&hits[0].s>=58) hits=hits.filter(h=>h.s!==48);   // typo guesses only when nothing matches properly
+  hits=hits.slice(0,30);
+  const have=new Set(hits.map(h=>h.e.sid+"|"+h.e.u.file+"|"+h.e.sub));
+  const more=nq.length>=3?IX.subs.filter(o=>!have.has(o.sid+"|"+o.u.file+"|"+o.sub)).map(o=>({o,c:o.txt.split(" "+nq+" ").length-1})).filter(x=>x.c>0).sort((a,b)=>b.c-a.c).slice(0,6):[];
+  return {hits,more};
+}
+const termLink=(e,absolute)=>{ const h=`#/${e.sid}/u/${e.u.file}/${e.sub?"notes/"+encodeURIComponent(e.sub):"glossary"}`; return absolute?location.pathname+location.search+h:h; };
+function termWhere(e){ const st=(e.u.subtopics||[]).find(x=>x.id===e.sub); return `${esc(subjName(e.sid))} · ${esc(e.u.name)}${st?` · ${esc(st.id&&!/\.0$/.test(st.id)?st.id+" ":"")}${esc(st.title)}`:""}`; }
+async function findPage(q0){
+  setSubjectTheme(""); $("#where").textContent="";
+  app.innerHTML=`<button class="back" id="bk">← back</button><header class="th"><h1>look up</h1></header>
+    <input class="search" id="fq" placeholder="a term, e.g. idiographic" autocomplete="off" autocapitalize="off" spellcheck="false" value="${esc(q0)}">
+    <div id="fres"><p class="mute small" style="margin-top:14px">loading…</p></div>`;
+  $("#bk").onclick=()=>history.length>1?history.back():go("#/today");
+  const IX=await termIndex(), inp=$("#fq");
+  const draw=q=>{ const box=$("#fres"); if (!box) return; q=q.trim();
+    if (q.length<2){ box.innerHTML=`<p class="mute small" style="margin-top:14px">Search any term from your notes and glossaries. You land on the topic it lives in.</p>`; return; }
+    const {hits,more}=termSearch(q,IX);
+    box.innerHTML=(hits.length?hits.map((h,i)=>{ const e=h.e, rd=e.sub&&readList(e.u,e.sid).find(it=>it.s===e.sub), s=DB.subjects.find(x=>x.id===e.sid);
+        return `<div class="hit"><div class="hh"><i class="sd" style="background:${s?s.color:"#888"}"></i><b>${esc(e.t)}</b>${e.kind==="topic"?`<span class="tag">topic</span>`:""}</div>
+          ${e.d?`<p class="hd">${fmt(e.d.length>420?e.d.slice(0,420)+"…":e.d)}</p>`:""}
+          <p class="small mute hw">${termWhere(e)}</p>
+          <div class="row"><button class="btn sm ghost" data-go="${termLink(e)}">${e.sub?"open in notes":"open the glossary"}</button>${rd?`<button class="btn sm ghost" data-go="#/${e.sid}/u/${e.u.file}/reading">textbook</button>`:""}</div></div>`; }).join("")
+      :`<p class="mute" style="margin-top:14px">Nothing for “${esc(q)}” in your notes or glossaries. Check the spelling, or try a shorter word.</p>`)
+      +(more.length?`<h2 class="sech">also mentioned in</h2><div class="panel">${more.map(m=>`<button class="wrow" data-go="#/${m.o.sid}/u/${m.o.u.file}/notes/${encodeURIComponent(m.o.sub)}"><i style="background:${(DB.subjects.find(x=>x.id===m.o.sid)||{}).color||"#888"}"></i><span>${esc(m.o.title)}</span><em style="color:var(--ink2)">${esc(m.o.u.name)} · ${m.c}×</em></button>`).join("")}</div>`:"");
+    bindGo(box); };
+  let tm=null; inp.oninput=()=>{ clearTimeout(tm); tm=setTimeout(()=>{ history.replaceState(null,"","#/find/"+encodeURIComponent(inp.value.trim())); draw(inp.value); },120); };
+  draw(q0); inp.focus(); inp.setSelectionRange(inp.value.length,inp.value.length);
+}
+const TGEN=new Set(["research","approach","behavior","study","method","theory","evidence","evaluation","explanation","process","information","knowledge","example","development","factor","effect","result","analysis"].map(tnorm));
+/* chips under a question: the terms in it that your notes define. Tap one for the definition and where it lives */
+async function termChips(el, text, sid){
+  if (!el) return; const IX=await termIndex(); if (!el.isConnected) return;
+  const hay=" "+tnorm(text)+" ", got=[];
+  for (const e of IX.chips){ if (e.sid!==sid||e.n.length<5||(e.words.length===1&&(e.n.length<7||TGEN.has(e.n)))) continue;
+    if (!hay.includes(" "+e.n+" ")||got.some(g=>g.n.includes(e.n))) continue; got.push(e); if (got.length>=8) break; }
+  if (!got.length) return;
+  got.sort((a,b)=>hay.indexOf(" "+a.n+" ")-hay.indexOf(" "+b.n+" "));
+  el.innerHTML=`<p class="lab">terms in this question</p><div class="chips">${got.map((e,i)=>`<button class="chip" data-i="${i}">${esc(e.t)}</button>`).join("")}</div>`;
+  el.querySelectorAll(".chip").forEach(b=>b.onclick=()=>termPop(got[+b.dataset.i]));
+}
+function termPop(e){
+  const m=document.createElement("div"); m.className="modal";
+  m.innerHTML=`<div class="card"><h2 style="text-transform:none;letter-spacing:0;font-size:18px;color:var(--ink)">${esc(e.t)}</h2>${e.d?`<p>${fmt(e.d)}</p>`:`<p class="mute small">no definition saved: see the notes</p>`}
+    <p class="small mute">${termWhere(e)}</p>
+    <div class="row" style="justify-content:space-between;margin-top:12px"><button class="btn ghost sm" data-n>close</button><span class="row"><a class="btn ghost sm" style="text-decoration:none" target="_blank" rel="noopener" href="${esc(termLink(e,true))}">open notes ↗</a></span></div></div>`;
+  document.body.appendChild(m); m.querySelector("[data-n]").onclick=()=>m.remove(); m.onclick=ev=>{ if (ev.target===m) m.remove(); };
+}
+{ const gf=$("#gfind"); if (gf) gf.onclick=()=>go("#/find"); }
+document.addEventListener("keydown",e=>{ if (e.key==="/"&&!/^(INPUT|TEXTAREA|SELECT)$/.test((document.activeElement||{}).tagName||"")&&!e.metaKey&&!e.ctrlKey){ e.preventDefault(); go("#/find"); } });
 
 /* ---------- start ---------- */
 cloudInit(); ghSync();
