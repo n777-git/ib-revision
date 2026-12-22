@@ -371,8 +371,8 @@ function pickQ(scores, rd, not){
 }
 function makePlan(scores){
   const p={v:1, at:Date.now()};
-  const r=scores.find(x=>x.rd&&rdVal(x.rd)<2);       // weakest topic whose section isn't read yet
-  if (r) p.read={sid:r.sid,file:r.u.file,id:r.rd.id};
+  const r=scores.find(x=>x.rd&&(rdVal(x.rd)<2||rdAgain(x.rd)));       // weakest topic whose section isn't read yet, or was read long ago
+  if (r) p.read={sid:r.sid,file:r.u.file,id:r.rd.id, ...(rdVal(r.rd)>=2?{re:1}:{})};   // re = a re-read
   else { // nothing weak: next unread section, a different subject each day
     const sids=DB.subjects.map(s=>s.id).filter(id=>DB.subj[id]&&DB.subj[id].reading), n=Math.floor(Date.now()/864e5);
     for (let i=0;i<sids.length&&!p.read;i++){ const sid=sids[(n+i)%sids.length];
@@ -444,17 +444,17 @@ async function todayPage(){
   const A=d.ak, akT=`<div class="task ${ok.anki?"ok":""}"><label class="th2">${box("anki")}<b>anki reviews</b><em>~15 min</em></label>
     <p class="small mute">${A?`${A.r} done today · ${A.due?A.due+" still due":"nothing due"}`:"do today's reviews in anki"}</p><div id="anki"></div></div>`;
   // read
-  const wk=it&&weakOf(it.sid,it.u.file,it.s), know=knowList(wk), rv=it?rdVal(it):0, rr=it&&S.rd[it.key], nxt=it&&rv>=2&&nextRead(it);
+  const wk=it&&weakOf(it.sid,it.u.file,it.s), know=knowList(wk), re=!!(it&&P.read.re), reDone=re&&reReadOn(it,dayKey()), rv=it?(re?(reDone?3:0):rdVal(it)):0, rr=it&&S.rd[it.key], nxt=it&&rv>=2&&nextRead(it);
   const rdName=x=>`${x.s&&!/\.0$/.test(x.s)?esc(x.s)+" ":""}${esc(x.t)}`;
   const doneRd=(P.done||[]).map(r=>planRead({read:r})).filter(Boolean);
-  const rdT=`<div class="task ${ok.read?"ok":""}"><label class="th2">${box("read")}<b>read</b><em>~20 min</em></label>
+  const rdT=`<div class="task ${ok.read?"ok":""}"><label class="th2">${box("read")}<b>${re?"re-read":"read"}</b><em>~20 min</em></label>
     ${doneRd.length?`<p class="small mute" style="margin:0 0 6px">read today: ${doneRd.map(rdName).join(" · ")}</p>`:""}
     ${it?`<p class="tt">${dot(it.sid)}<a href="#/${it.sid}/u/${it.u.file}/reading">${rdName(it)}</a></p>
       ${rdSource(it)?`<p class="small" style="margin:4px 0 0">${rdSource(it)}</p>`:""}${it.kg?`<div class="kgs">${rdKognity(it)}</div>`:""}
       ${rr&&rr.v?`<p class="small mute" style="margin:6px 0 0">${rdWhen(rr)}</p>`:""}
       ${wk?`<p class="small mute" style="margin:6px 0 0">why: ${esc(weakWhy(wk))}</p>`:""}
       ${know.length?`<div class="know"><p class="lab">you should know</p><ul>${know.map(t=>`<li>${t}</li>`).join("")}</ul></div>`:""}
-      <div class="seg">${[1,2].map(n=>`<button data-rv="${n}" class="${rv===n?"on":""}">${RD_LABELS[n]}</button>`).join("")}</div>
+      <div class="seg">${(re?[3]:[1,2]).map(n=>`<button data-rv="${n}" class="${rv===n?"on":""}">${RD_LABELS[n]}</button>`).join("")}</div>
       ${rv===1?`<input class="rdn" data-rn="${esc(it.key)}" placeholder="got up to… (e.g. p. 14)" value="${esc(rr&&rr.n||"")}">`:""}
       ${nxt?`<button class="btn sm" style="margin-top:8px" data-rnext="1">read the next one: ${rdName(nxt)} →</button>`:""}`
      :`<p class="small mute">everything's read: re-read a weak topic or open any Textbook page</p>`}</div>`;
@@ -509,7 +509,7 @@ async function todayPage(){
   <p class="foot">${window.claude?"":`<button id="syncb"><span id="syncst">${ghLabel()}</span></button> · `}<button id="bkp">backup</button></p>`;
   app.querySelectorAll("[data-s]").forEach(b=>b.onclick=()=>go(b.dataset.s==="today"?"#/today":"#/"+b.dataset.s));
   app.querySelectorAll("[data-h]").forEach(b=>b.onchange=()=>{ const r=dayRec(); r.h=r.h||[]; if(b.checked){ if(!r.h.includes(b.dataset.h)) r.h.push(b.dataset.h);} else r.h=r.h.filter(x=>x!==b.dataset.h);
-    if (b.checked && b.dataset.h==="read" && it && rdVal(it)<2) rdSet(it,2);   // ticking "read" marks the section read, so it isn't planned again
+    if (b.checked && b.dataset.h==="read" && it){ if (re){ if (!reDone) rdSet(it,3); } else if (rdVal(it)<2) rdSet(it,2); }   // ticking "read" marks the section read, so it isn't planned again
     r.t=Date.now(); DIRTY.add("_me"); save(); todayPage(); });
   app.querySelectorAll("[data-rv]").forEach(b=>b.onclick=()=>{ rdSet(it,+b.dataset.rv); const y=scrollY; todayPage().then(()=>scrollTo(0,y)); });
   app.querySelectorAll("[data-rn]").forEach(b=>b.onchange=()=>rdNote(b.dataset.rn, b.value));
@@ -609,7 +609,7 @@ async function akCards(sid){   // every site flashcard for one subject, shaped a
   const tag=t=>String(t).replace(/[\s:"]+/g,"_");
   return sub.units.flatMap(u=>deck(u,sid).map(c=>({key:c.key, deck:`IB::${clean(s.name)}::${clean((u.code?u.code+" ":"")+u.name)}`,
     tags:["ib-revision", `ib::${sid}::${tag(c.s||u.code||u.file)}`],
-    f:{Front:fmt(c.f), Back:fmt(c.b), Where:esc(`${s.name} · ${u.code||""} ${c.s||""}`.trim()), Key:c.key}})));
+    f:{Front:fmt(c.f), Back:sid!=="psychology"&&c.b.length>250?`<div style="text-align:left">${fmt(c.b)}</div>`:fmt(c.b), Where:esc(`${s.name} · ${u.code||""} ${c.s||""}`.trim()), Key:c.key}})));
 }
 async function akSendBox(){
   const counts={}; for (const s of DB.subjects) counts[s.id]=(await akCards(s.id)).length;
@@ -915,10 +915,16 @@ function readList(u, sid=S.subj){
   return (R.units[u.file]||[]).map(x=>({...x, id:x.id||x.s, key:qk(sid,"rd:"+u.file+"/"+(x.id||x.s)), sid, u}));
 }
 const rdVal = it => { const r=S.rd[it.key]; return r?r.v:0; };
+// a section you've read can be planned again, but only much later (60 days since the last read) and only while its topic is weak
+const RE_DAYS=60;
+const rdAgain = it => { const r=S.rd[it.key]; if (!r||r.v<2) return false;
+  const L=(r.log||[]).filter(x=>x[1]>=2).map(x=>x[0]).sort().pop(), t=L?new Date(L+"T12:00").getTime():(r.t||Date.now());
+  return Date.now()-t>=RE_DAYS*864e5; };
+const reReadOn = (it,day) => ((S.rd[it.key]||{}).log||[]).some(x=>x[0]===day&&x[1]===3);
 // every change is logged with its day (S.rd[key].log = [[day, v], ...]) so each section shows when it was read
 function rdSet(it, v){
   const o=S.rd[it.key]||{}, day=dayKey();
-  if (v && (o.v||0)<v) bump("rd");   // counts toward today's reading task
+  if (v && ((o.v||0)<v || (v===3 && !reReadOn(it,day)))) bump("rd");   // counts toward today's reading task
   const log=(o.log||[]).filter(x=>x[0]!==day); if (v) log.push([day,v]);
   S.rd[it.key]={...o, v, t:Date.now(), log}; DIRTY.add(it.sid); save();
 }
