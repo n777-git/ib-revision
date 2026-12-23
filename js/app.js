@@ -633,12 +633,14 @@ async function akConnect(){
     localStorage.setItem(AK_LS,"1"); toast("anki connected"); akRefresh(true);
   }catch(e){ toast("open anki (with AnkiConnect) on this laptop first"); }
 }
+const akWhere=(s,u)=>`${s.name.replace("Sports, Exercise and Health Science","SEHS")} · ${u.name}`;   // shown at the top of every card front
+const AK_TPL={Front:"<div class=where>{{Where}}</div>{{Front}}", Back:"{{FrontSide}}<hr id=answer>{{Back}}"};
 async function akCards(sid){   // every site flashcard for one subject, shaped as Anki notes
   const sub=await loadSubject(sid), s=DB.subjects.find(x=>x.id===sid), clean=t=>String(t).replace(/::/g,":").trim();
   const tag=t=>String(t).replace(/[\s:"]+/g,"_");
   return sub.units.flatMap(u=>deck(u,sid).map(c=>({key:c.key, deck:`IB::${clean(s.name)}::${clean((u.code?u.code+" ":"")+u.name)}`,
     tags:["ib-revision", `ib::${sid}::${tag(c.s||u.code||u.file)}`],
-    f:{Front:fmt(c.f), Back:sid!=="psychology"&&c.b.length>250?`<div style="text-align:left">${fmt(c.b)}</div>`:fmt(c.b), Where:esc(`${s.name} · ${u.code||""} ${c.s||""}`.trim()), Key:c.key}})));
+    f:{Front:fmt(c.f), Back:sid!=="psychology"&&c.b.length>250?`<div style="text-align:left">${fmt(c.b)}</div>`:fmt(c.b), Where:esc(akWhere(s,u)), Key:c.key}})));
 }
 async function akSendBox(){
   const counts={}; for (const s of DB.subjects) counts[s.id]=(await akCards(s.id)).length;
@@ -662,8 +664,10 @@ async function akSendBox(){
 async function akSend(sids, say){
   say("checking anki…");
   if (!(await ak("modelNames")).includes(AK_MODEL)) await ak("createModel",{modelName:AK_MODEL, inOrderFields:["Front","Back","Where","Key"],
-    css:".card{font-family:system-ui,sans-serif;font-size:20px;line-height:1.45;text-align:center;color:#1c1c1c;background:#fff;padding:12px}.where{font-size:12px;color:#888;margin-top:16px}.nightMode .card,.card.nightMode{color:#eee;background:#1e1e1e}",
-    cardTemplates:[{Name:"Card 1", Front:"{{Front}}", Back:"{{FrontSide}}<hr id=answer>{{Back}}<div class=where>{{Where}}</div>"}]});
+    css:".card{font-family:system-ui,sans-serif;font-size:20px;line-height:1.45;text-align:center;color:#1c1c1c;background:#fff;padding:12px}.where{font-size:13px;color:#888;margin-bottom:14px}.nightMode .card,.card.nightMode{color:#eee;background:#1e1e1e}",
+    cardTemplates:[{Name:"Card 1", ...AK_TPL}]});
+  else { const t=await ak("modelTemplates",{modelName:AK_MODEL}), n=Object.keys(t)[0];   // older cards showed the subject on the back only
+    if (t[n].Front!==AK_TPL.Front||t[n].Back!==AK_TPL.Back) await ak("updateModelTemplates",{model:{name:AK_MODEL, templates:{[n]:AK_TPL}}}); }
   const want=[]; for (const sid of sids) want.push(...await akCards(sid));
   say("reading what's already in anki…");
   const ids=await ak("findNotes",{query:`"note:${AK_MODEL}"`}), have={};
@@ -1013,10 +1017,11 @@ function deck(u, sid=S.subj){
   // English: quote cards only (the user found concept/theme term cards useless); terms still show on the notes pages
   const own=(u.subtopics||[]).some(s=>(s.terms||[]).length), terms=sid==="english"?[]:allTerms(u).filter(x=>(x.s||!own)&&!(u.nocard||[]).includes(x.t));   // nocard: obvious terms cut on 14 Dec
   // u.deck (15 Dec): hand-cut exam-useful cards [front, back, subtopic, example/study line]; replaces term cards for that unit.
+  // An optional 5th element is a clearer front to show. The key still comes from the first one, so Anki history is kept.
   // Cut terms stay in the notes and glossary, so any can be added back to the deck later.
   // English quote cards with a 4th element are fill-the-gap: those words are blanked on the front.
   const gap=(q,w)=>String(w).split(";").reduce((t,x)=>t.replace(x, x.split(/\s+/).map(()=>"_____").join(" ")),q);
-  const cards=u.deck ? u.deck.map(c=>({id:"d:"+c[0],f:c[0],b:c[1]+(c[3]?"\n\n"+c[3]:""),s:c[2]||""}))
+  const cards=u.deck ? u.deck.map(c=>({id:"d:"+c[0],f:c[4]||c[0],b:c[1]+(c[3]?"\n\n"+c[3]:""),s:c[2]||""}))
     : terms.map(x=>({id:"t:"+x.t,f:x.t,b:x.d,s:x.s}));
   cards.push(...(u.cards||[]).map((c,i)=>({id:"c"+i, f:c[3]?c[0]+"\n\n"+gap(String(c[1]).split("\n\n")[0],c[3]):c[0], b:c[1], s:c[2]||""})));
   return cards.map(c=>({...c,key:qk(sid,u.file+"/"+c.id)}));
@@ -1032,7 +1037,7 @@ function flashcards(u){
     app.innerHTML=`<button class="back" id="bk">← ${esc(u.name)}</button>
      <div class="row between" style="margin-top:8px"><h2>Flashcards</h2><span class="mute small">${nk}/${all.length} known</span></div>
      <div class="row" style="margin-top:10px"><button class="btn sm ${mode==="all"?"":"ghost"}" data-m="all">All cards</button><button class="btn sm ${mode==="left"?"":"ghost"}" data-m="left">Not known yet</button></div>
-     <div class="fc-wrap"><button class="fc ${flip?"flip":""}" id="fc"><div class="fc-in"><div class="fc-f"><span class="tag">${esc(c.s||u.code)}</span><p>${fmt(c.f)}</p><span class="hint">Tap to flip</span></div><div class="fc-b"><p>${fmt(c.b)}</p></div></div></button></div>
+     <div class="fc-wrap"><button class="fc ${flip?"flip":""} ${c.b.length>320?"long":""}" id="fc"><div class="fc-in"><div class="fc-f"><span class="tag">${esc(akWhere(DB.subjects.find(x=>x.id===S.subj),u))}</span><p>${fmt(c.f)}</p><span class="hint">Tap to flip</span></div><div class="fc-b"><p>${fmt(c.b)}</p></div></div></button></div>
      <p class="hint" style="text-align:center">${i+1} of ${list.length}${known(c)?" · marked known":""}</p>
      <div class="fc-nav"><button class="btn ghost" id="pv">←</button><button class="btn ghost" id="ag">Still learning</button><button class="btn" id="ok">Got it ✓</button><button class="btn ghost" id="nx">→</button></div>`;
     $("#bk").onclick=()=>go(base);
