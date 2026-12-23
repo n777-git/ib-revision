@@ -511,11 +511,13 @@ async function todayPage(){
   const q2=pickQ(scores, new Set(P.ws.map(x=>x.id))), Q2=planQ(q2), wu=scores[0];
   const gx=scores.find(x=>x.sub&&!(x.u.written||[]).some(q=>q.s===x.sub&&!qRec(x.sid,q)));   // weak topic with no untried question left
   const rgs=goalsLive().map(goalState).find(o=>o.g.m==="read"&&o.pace==="behind"), gr=rgs&&goalReadPick(rgs.g,scores);
+  const pn=ppNext(scores);
   const extra=[
     gx&&aiKey()?`<button class="wrow" data-gen="1">${dot(gx.sid).replace("sd","")}<span>new AI question: ${esc(gx.title)}</span><em style="color:var(--ink2)">bank used up</em></button>`:"",
     Q2?`<button class="wrow" data-go="#/${Q2.sid}/u/${Q2.file}/written/${encodeURIComponent(Q2.id)}">${dot(Q2.sid).replace("sd","")}<span>another exam question: ${esc(Q2.q.s||Q2.u.name)}</span><em style="color:var(--ink2)">${Q2.q.m} marks</em></button>`:"",
     wu?`<button class="wrow" data-go="#/${wu.sid}/u/${wu.u.file}">${dot(wu.sid).replace("sd","")}<span>quick quiz: ${esc(wu.u.name)}</span><em style="color:var(--ink2)">unit page</em></button>`:"",
     gr?`<button class="wrow" data-go="#/${gr.sid}/u/${gr.file}/reading">${dot(gr.sid).replace("sd","")}<span>read: ${esc(gr.title)}</span><em style="color:var(--ink2)">behind on your reading goal</em></button>`:"",
+    pn?`<button class="wrow" data-go="#/${pn.sid}/exam/papers/${encodeURIComponent(pn.p.id)}">${dot(pn.sid).replace("sd","")}<span>${pn.t}: ${esc(pn.p.title)}</span><em style="color:var(--ink2)">${pn.v}</em></button>`:"",
   ].join("");
 
   app.innerHTML=`${subjectSwitcher(true)}
@@ -1334,6 +1336,14 @@ function injectPP(sid, units){
   delete TWINS[sid];
 }
 const hms=s=>{ s=Math.max(0,Math.round(s)); return Math.floor(s/3600)+":"+String(Math.floor(s/60)%60).padStart(2,"0")+":"+String(s%60).padStart(2,"0"); };
+// the paper Today offers: one you're in the middle of, then one still to mark, then a new one from your weakest subject that has any
+function ppNext(scores){
+  const all=Object.entries(PAPERS).map(([k,p])=>({k,p,sid:k.slice(0,k.indexOf(":")),r:S.pp[k]||{}})).filter(x=>DB.subj[x.sid]);
+  const a=all.find(x=>x.r.st==="sit"); if (a) return {...a, t:"carry on with", v:`${Math.max(0,Math.round(a.p.time-(a.r.used||0)/60))} min left`};
+  const b=all.find(x=>x.r.st==="done"&&x.p.questions.some(q=>(x.r.got||{})[q.id]==null)); if (b) return {...b, t:"finish marking", v:"not all marked"};
+  const rank=sid=>{ const i=scores.findIndex(x=>x.sid===sid); return i<0?1e9:i; };
+  const c=all.filter(x=>!ppSat(x.r)).sort((x,y)=>rank(x.sid)-rank(y.sid))[0]; return c?{...c, t:"sit a past paper", v:`${c.p.time} min`}:null;
+}
 function papersPage(id){
   const sid=S.subj, base=`#/${sid}/exam/papers`, k=sid+":"+id;
   if (id && PAPERS[k]){ const st=(S.pp[k]||{}).st; return st==="sit"?paperSit(k):st==="done"?paperMarks(k):paperStart(k); }
