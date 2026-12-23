@@ -517,3 +517,4 @@ details.cpat{display:block}
 .ppset{display:flex;align-items:center;gap:8px;flex:none}.ppset b{min-width:44px;text-align:center;font-variant-numeric:tabular-nums}
 .pptot{font-size:18px;color:var(--mute);white-space:nowrap}.pptot b{font-size:32px;color:var(--ink)}
 .ppms{margin-top:10px}.ppms summary{cursor:pointer}.ppms ul{margin:6px 0;padding-left:20px}.ppms table{margin-top:8px}
+.ppopts{display:grid;gap:8px;margin-top:12px}.ppopts .opt.on{border-color:var(--acc);background:var(--acc-soft)}
