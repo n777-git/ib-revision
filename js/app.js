@@ -360,17 +360,38 @@ const planQ=w=>{ if(!w) return null; const u=findUnit(w.sid,w.file); const q=u&&
 // a question answered before today rests: 7 days after any attempt, 28 days once it got full marks
 const qRest=(sid,q)=>{ const r=S.w[qk(sid,q.id)], t=r&&(r.dt||r.t); if (!t||dayKey(new Date(t))===dayKey()) return false;
   const age=Date.now()-t; return age<7*864e5 || ((r.best||0)>=q.m && age<28*864e5); };
-function pickQ(scores, rd, not){
-  const pr=(sid,q)=>{ const r=S.w[qk(sid,q.id)]; return !r||!r.n?0:1+(r.best||0)/q.m; };   // never tried first, then lowest best score
-  const skip=q=>not instanceof Set ? not.has(q.id) : q.id===not;
-  const best=(sid,qs)=>qs.filter(q=>(q.ms||q.bands||q.lk)&&!skip(q)&&!qRest(sid,q)).sort((a,b)=>pr(sid,a)-pr(sid,b))[0];
-  for (const x of scores){ const q=best(x.sid,(x.u.written||[]).filter(q=>q.s===x.sub)); if (q) return {sid:x.sid,file:x.u.file,id:q.id}; }
-  if (rd){ const u=findUnit(rd.sid,rd.file); if (u){ const it=planRead({read:rd});
-    const q=best(rd.sid,(u.written||[]).filter(q=>it&&it.s&&q.s===it.s))||best(rd.sid,u.written||[]); if (q) return {sid:rd.sid,file:u.file,id:q.id}; } }
+/* the same question can be in the bank more than once (178 in SEHS): copies count as one question.
+   Same wording AND same scenario; "explain this using schema theory" about two different scenarios is two questions */
+const TWK=new WeakMap();
+const twinKey=q=>{ let k=TWK.get(q); if (k==null) TWK.set(q, k=(String(q.ctx||"")+"|"+q.q).toLowerCase().replace(/<[^>]+>/g," ").replace(/[^\p{L}\p{N}|]+/gu," ").trim()); return k; };
+const TWINS={};
+function twins(sid,q){
+  const sub=DB.subj[sid]; if (!sub) return [q];
+  if (!TWINS[sid]){ const m=TWINS[sid]=new Map(); for (const u of sub.units) for (const x of u.written||[]){ const k=twinKey(x); m.has(k)?m.get(k).push(x):m.set(k,[x]); } }
+  const t=TWINS[sid].get(twinKey(q)); return t&&t.includes(q)?t:[q];
+}
+// the newest answer to a question or any copy of it
+const qRec=(sid,q)=>twins(sid,q).map(t=>S.w[qk(sid,t.id)]).filter(r=>r&&r.n).sort((a,b)=>(b.dt||b.t||0)-(a.dt||a.t||0))[0]||null;
+const qToday=(sid,q)=>{ const r=S.w[qk(sid,q.id)]; return !!(r&&r.dt&&dayKey(new Date(r.dt))===dayKey()); };
+const qBusy=(sid,q)=>twins(sid,q).some(t=>qToday(sid,t)||qRest(sid,t));   // answered today or resting, itself or a copy
+/* random, but the same all day and on every device: the number comes from the date plus a name */
+function dayRand(name){
+  let h=2166136261; for (const c of dayKey()+"|"+name){ h^=c.charCodeAt(0); h=Math.imul(h,16777619); }
+  h^=h>>>16; h=Math.imul(h,2246822507); h^=h>>>13; h=Math.imul(h,3266489909); h^=h>>>16;
+  return ((h>>>0)+.5)/4294967296;
+}
+// weighted lottery: every item can win, one with weight 2 wins twice as often as one with weight 1
+const draw1=(items,name,weight)=>{ let b=null, bk=Infinity; for (const x of items){ const k=-Math.log(dayRand(name(x)))/weight(x); if (k<bk){ bk=k; b=x; } } return b; };
+// never tried = 1; answered before = 0.3 after full marks, up to 2 after no marks
+const qWeight=(sid,q)=>{ const r=qRec(sid,q); return !r?1:.3+1.7*Math.max(0,1-(r.last??r.best??0)/q.m); };
+const qOpen=(sid,q)=>(q.ms||q.bands||q.lk)&&!qBusy(sid,q);
+function pickQ(scores, not){   // a question from the weakest topic that has one free
+  for (const x of scores){ const q=draw1((x.u.written||[]).filter(q=>q.s===x.sub&&qOpen(x.sid,q)&&!twins(x.sid,q).some(t=>not.has(t.id))), q=>x.sid+q.id, q=>qWeight(x.sid,q));
+    if (q) return {sid:x.sid,file:x.u.file,id:q.id}; }
   return null;
 }
 function makePlan(scores){
-  const p={v:1, at:Date.now()};
+  const p={v:2, at:Date.now()};   // v2 = random picks (23 Dec)
   const r=scores.find(x=>x.rd&&(rdVal(x.rd)<2||rdAgain(x.rd)));       // weakest topic whose section isn't read yet, or was read long ago
   if (r) p.read={sid:r.sid,file:r.u.file,id:r.rd.id, ...(rdVal(r.rd)>=2?{re:1}:{})};   // re = a re-read
   else { // nothing weak: next unread section, a different subject each day
@@ -380,28 +401,31 @@ function makePlan(scores){
   p.ws=pickQs(scores, p.read); p.w=p.ws[0]||null;
   return p;
 }
-/* about WT marks of exam questions: one per weak subtopic first, then the reading unit, then any subject in turn */
+/* about WT marks of exam questions, mostly random: what's left over first, then each pick is a dice roll,
+   about 1 in 3 from a weak topic, 1 in 10 from today's reading topic, the rest from anywhere (subjects take turns, units spread out) */
 function pickQs(scores, rd, keep=[]){
-  const out=[], used=new Set(); let tot=0;
-  for (const x of keep){ const Q=planQ(x); if (Q&&!used.has(x.id)){ used.add(x.id); out.push(x); tot+=Q.q.m; } }   // already done today: stays in the list
+  const out=[], used=new Set(), use=(sid,q)=>twins(sid,q).forEach(t=>used.add(t.id)); let tot=0;
+  for (const x of keep){ const Q=planQ(x); if (Q&&!used.has(x.id)){ use(x.sid,Q.q); out.push(x); tot+=Q.q.m; } }   // already done today: stays in the list
   const add=x=>{ const Q=x&&planQ(x); if (!Q||used.has(x.id)) return false;
     if (tot>0 && tot+Q.q.m>WT()+3) { used.add(x.id); return false; }   // would overshoot a lot: skip it
-    used.add(x.id); out.push(x); tot+=Q.q.m; return true; };
+    use(x.sid,Q.q); out.push(x); tot+=Q.q.m; return true; };
   // questions left over from the last 3 days' plans come first (marked c:1 so Today can say so)
   for (let k=1;k<=3&&tot<WT()-1;k++){ const dd=new Date(); dd.setDate(dd.getDate()-k); dd.setHours(0,0,0,0);
     const pd=S.day&&S.day[dayKey(dd)];
     for (const x of (pd&&pd.plan&&pd.plan.ws)||[]){ const r=S.w[qk(x.sid,x.id)];
       const Q=planQ(x);   // left over = not answered since that day, and not resting from an earlier answer either
-      if (!(r&&r.dt&&r.dt>=dd.getTime()) && !(Q&&qRest(x.sid,Q.q))) add({sid:x.sid,file:x.file,id:x.id,c:1}); } }
-  for (let i=0;i<scores.length&&tot<WT()-1;i++) add(pickQ(scores.slice(i,i+1), null, used));
-  for (let n=0;n<3&&tot<WT()-1;n++) if (!add(pickQ([], rd, used))) break;
-  const sids=DB.subjects.map(s=>s.id).filter(id=>DB.subj[id]), day=Math.floor(Date.now()/864e5);
-  for (let guard=0, i=0; tot<WT()-1 && guard<60; guard++, i++){
-    const sid=sids[(day+i)%sids.length], sub=DB.subj[sid]; if (!sub) continue;
-    const all=sub.units.flatMap(u=>(u.written||[]).map(q=>({u,q})));
-    const pr=q=>{ const r=S.w[qk(sid,q.id)]; return (!r||!r.n?0:1+(r.best||0)/q.m) + ((q.id.length*7+day)%5)/50; };   // small daily shuffle
-    const c=all.filter(({q})=>(q.ms||q.bands||q.lk)&&!used.has(q.id)&&!qRest(sid,q)).sort((a,b)=>pr(a.q)-pr(b.q))[0];
-    if (c) add({sid, file:c.u.file, id:c.q.id});
+      if (!(r&&r.dt&&r.dt>=dd.getTime()) && !(Q&&qBusy(x.sid,Q.q))) add({sid:x.sid,file:x.file,id:x.id,c:1}); } }
+  const sids=DB.subjects.map(s=>s.id).filter(id=>DB.subj[id]&&DB.subj[id].units.some(u=>(u.written||[]).length)), day=Math.floor(Date.now()/864e5), it=rd&&planRead({read:rd});
+  const units=new Set(out.map(x=>x.sid+x.file)), topics=new Set();
+  const from=(sid,list,n)=>{   // draw one that still fits; a unit already in today's list is 4 times less likely
+    const c=draw1(list.filter(({q})=>!used.has(q.id)&&(!tot||tot+q.m<=WT()+3)&&qOpen(sid,q)), c=>n+sid+c.q.id, ({u,q})=>qWeight(sid,q)*(units.has(sid+u.file)?.25:1));
+    if (!c||!add({sid,file:c.u.file,id:c.q.id})) return false; units.add(sid+c.u.file); return true; };
+  for (let n=0,i=0; sids.length && tot<WT()-1 && n<60; n++){
+    const roll=dayRand("roll"+n);
+    if (roll<.35){ const x=draw1(scores.filter(x=>!topics.has(x.sid+x.sub)), x=>n+x.sid+x.sub, x=>x.score);   // the weaker, the likelier
+      if (x){ topics.add(x.sid+x.sub); if (from(x.sid,(x.u.written||[]).filter(q=>q.s===x.sub).map(q=>({u:x.u,q})),n)) continue; } }
+    else if (roll<.45 && it && it.s){ const u=findUnit(rd.sid,rd.file); if (from(rd.sid,(u.written||[]).filter(q=>q.s===it.s).map(q=>({u,q})),n)) continue; }
+    const sid=sids[(day+i++)%sids.length]; from(sid, DB.subj[sid].units.flatMap(u=>(u.written||[]).map(q=>({u,q}))), n);
   }
   return out;
 }
@@ -431,7 +455,7 @@ async function todayPage(){
   const d=dayRec();
   if (!d.plan || (d.plan.read&&!planRead(d.plan)) || (d.plan.w&&!planQ(d.plan.w))){ d.plan=makePlan(scores); d.t=Date.now(); DIRTY.add("_me"); save(); }
   // re-pick if a question vanished, or turns out to be resting (e.g. the answer synced in from the phone after the plan was made)
-  if (!d.plan.ws || d.plan.ws.some(x=>{ const Q=planQ(x); return !Q||qRest(x.sid,Q.q); })){
+  if (!d.plan.ws || d.plan.ws.some(x=>{ const Q=planQ(x); return !Q||qRest(x.sid,Q.q)||(d.plan.v>=2&&!qToday(x.sid,Q.q)&&qBusy(x.sid,Q.q)); })){
     const keep=(d.plan.ws||[]).filter(x=>{ const w=S.w[qk(x.sid,x.id)]; return w&&w.dt&&dayKey(new Date(w.dt))===dayKey(); });
     d.plan.ws=pickQs(scores, d.plan.read, keep); d.plan.w=d.plan.ws[0]||null; d.t=Date.now(); DIRTY.add("_me"); save(); }
   const P=d.plan, it=planRead(P), W=planQ(P.w), WS=P.ws.map(planQ).filter(Boolean), T=S.timer;
@@ -479,8 +503,8 @@ async function todayPage(){
   const wk7=[...Array(7)].reduce((a,_,i)=>{ const x=new Date(); x.setDate(x.getDate()-i); const r=S.day&&S.day[dayKey(x)]; return a+(r&&r.wm||0); },0);
   // got more time?
   const more=scores.filter(x=>!(it&&x.sid===it.sid&&x.u.file===it.u.file&&x.sub===it.s)).slice(0,3);
-  const q2=pickQ(scores.slice(1), null, new Set(P.ws.map(x=>x.id))), Q2=planQ(q2), wu=scores[0];
-  const gx=scores.find(x=>x.sub&&!(x.u.written||[]).some(q=>q.s===x.sub&&!(S.w[qk(x.sid,q.id)]||{}).n));   // weak topic with no untried question left
+  const q2=pickQ(scores, new Set(P.ws.map(x=>x.id))), Q2=planQ(q2), wu=scores[0];
+  const gx=scores.find(x=>x.sub&&!(x.u.written||[]).some(q=>q.s===x.sub&&!qRec(x.sid,q)));   // weak topic with no untried question left
   const rgs=goalsLive().map(goalState).find(o=>o.g.m==="read"&&o.pace==="behind"), gr=rgs&&goalReadPick(rgs.g,scores);
   const extra=[
     gx&&aiKey()?`<button class="wrow" data-gen="1">${dot(gx.sid).replace("sd","")}<span>new AI question: ${esc(gx.title)}</span><em style="color:var(--ink2)">bank used up</em></button>`:"",
@@ -1016,9 +1040,9 @@ function flashcards(u){
 
 /* ---------- written questions with markschemes ---------- */
 function suggestNext(list, not){
-  const sid=S.subj, fresh=list.filter(q=>q!==not&&!S.w[qk(sid,q.id)]);
-  if (fresh.length) return fresh[Math.floor(Math.random()*Math.min(fresh.length, 12))];
-  const done=list.filter(q=>q!==not).sort((a,b)=>(S.w[qk(sid,a.id)].best/a.m)-(S.w[qk(sid,b.id)].best/b.m));
+  const sid=S.subj, others=list.filter(q=>q!==not&&!(not&&twins(sid,q).includes(not))), fresh=others.filter(q=>!qRec(sid,q));
+  if (fresh.length) return fresh[Math.floor(Math.random()*fresh.length)];
+  const sc=q=>{ const r=qRec(sid,q); return (r.best||0)/q.m; }, done=others.sort((a,b)=>sc(a)-sc(b));
   return done[0]||null;
 }
 function writtenList(list, label, back, openId){
@@ -1317,8 +1341,8 @@ function printPage(){
   scrollTo(0,0);
 }
 function smartPickW(sid, pool, n){
-  const pr=q=>{ const r=S.w[qk(sid,q.id)]; return !r?0:1+(r.best||0)/q.m; };
-  return shuffle(pool).sort((a,b)=>pr(a)-pr(b)).slice(0,n);
+  const pr=q=>{ const r=qRec(sid,q); return !r?0:1+(r.best||0)/q.m; }, seen=new Set();
+  return shuffle(pool).filter(q=>{ const k=twinKey(q); return !seen.has(k)&&seen.add(k); }).sort((a,b)=>pr(a)-pr(b)).slice(0,n);
 }
 /* ---------- gaps ---------- */
 function gapsPage(){
