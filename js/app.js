@@ -21,27 +21,28 @@ async function loadSubject(id){
     (u.calc||[]).forEach((q,i)=>{ q.id = q.id || u.file+"-c"+(i+1); q.kind="calc"; q.unit=u.file });
     (u.written||[]).forEach((q,i)=>{ q.id = q.id || u.file+"-w"+(i+1); q.unit=u.file });
   });
-  injectGQ(id, units);
+  injectGQ(id, units); injectPP(id, units);
   const reading = BUNDLE[id + "/reading.json"] || null;   // what to read per subtopic (optional; built by tools/make-reading.ps1)
   return DB.subj[id] = {meta, units, reading};
 }
 
 /* ---------- saved progress (this device only) ---------- */
 const KEY = "ibRevision_v1";
-let S = {subj:null, tab:{}, q:{}, w:{}, fc:{}, p1:{}, rd:{}};
+let S = {subj:null, tab:{}, q:{}, w:{}, fc:{}, p1:{}, rd:{}, pp:{}};
 try { Object.assign(S, JSON.parse(localStorage.getItem(KEY)) || {}); } catch(e){}
 const save = () => { if (S.subj) DIRTY.add(S.subj); try { localStorage.setItem(KEY, JSON.stringify(S)); } catch(e){ if (!CLOUD) toast("Couldn't save: browser storage is full or blocked"); } cloudPush(); ghPush(); };
 const qk = (subj,id) => subj + ":" + id;
 
 /* ---------- markschemes: encrypted in the public site (build.ps1), unlocked with a key pasted once ----------
    The key syncs to your other devices through the private gist ("_me"). Locked questions carry lk:1. */
-let MS_OK = !window.REV_MS;
+let MS_OK = !window.REV_MS; const PAPERS = {};   // PAPERS["<sid>:<paper id>"]: past papers, encrypted as whole files (questions too)
 async function msUnlock(key){
   if (MS_OK) return true; if (!key || !window.crypto || !crypto.subtle) return false;
   try{
-    const bin=s=>Uint8Array.from(atob(s.trim()),c=>c.charCodeAt(0)), b=bin(window.REV_MS);
+    const bin=s=>Uint8Array.from(atob(s.trim()),c=>c.charCodeAt(0));
     const ck=await crypto.subtle.importKey("raw",bin(key),"AES-CBC",false,["decrypt"]);
-    const map=JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({name:"AES-CBC",iv:b.slice(0,16)},ck,b.slice(16))));
+    const open=async s=>{ const b=bin(s); return JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({name:"AES-CBC",iv:b.slice(0,16)},ck,b.slice(16)))); };
+    const map=await open(window.REV_MS); if (window.REV_PAPERS) Object.assign(PAPERS, await open(window.REV_PAPERS));
     for (const [f,qs] of Object.entries(map)){ const w=BUNDLE[f]&&BUNDLE[f].written; if (!w) continue;
       for (const [i,x] of Object.entries(qs)) if (w[i]){ Object.assign(w[i],x); delete w[i].lk; } }
     return MS_OK=true;
@@ -75,7 +76,7 @@ const tOf = v => typeof v === "number" ? Math.abs(v) : (v && v.t) || 0;
 function sliceOf(sid){
   if (sid==="_me") return {day:S.day||{}, akw:S.akw||null, mskey:S.mskey||null, wt:S.wt||null, coach:S.coach||null, gq:S.gq||null, goals:S.goals||null, accFrom:S.accFrom||null};
   const p = sid + ":", pick = m => Object.fromEntries(Object.entries(m||{}).filter(([k]) => k.startsWith(p)));
-  return {q: pick(S.q), w: pick(S.w), fc: pick(S.fc), rd: pick(S.rd), p1: S.p1[sid] || null, rs: (S.rs||{})[sid] || 0};
+  return {q: pick(S.q), w: pick(S.w), fc: pick(S.fc), rd: pick(S.rd), pp: pick(S.pp), p1: S.p1[sid] || null, rs: (S.rs||{})[sid] || 0};
 }
 function mergeIn(sid, R){
   if (sid==="_me"){ let ch=false; S.day=S.day||{};
@@ -96,11 +97,12 @@ function mergeIn(sid, R){
     const h=[...new Set([...(l.h||[]),...(r.h||[])])]; if (h.length!==(l.h||[]).length) ch=true; m.h=h; S.day[k]=m; } return ch; }
   S.rs = S.rs || {}; const rs = Math.max(S.rs[sid]||0, R.rs||0); S.rs[sid] = rs; let changed = false;
   S.rd = S.rd || {};
-  for (const m of ["q","w","fc","rd"]) {
+  for (const m of ["q","w","fc","rd","pp"]) {
     for (const [k,v] of Object.entries(S[m])) if (k.startsWith(sid+":") && rs && tOf(v) <= rs) { delete S[m][k]; changed = true; }
     for (const [k,v] of Object.entries(R[m]||{})) { if (rs && tOf(v) <= rs) continue; if (!(k in S[m]) || tOf(v) > tOf(S[m][k])) { S[m][k] = v; changed = true; } }
   }
   if (R.p1 && (!S.p1[sid] || tOf(R.p1) > tOf(S.p1[sid]))) { S.p1[sid] = R.p1; changed = true; }
+  if (DB.subj[sid]) injectPP(sid, DB.subj[sid].units);
   return changed;
 }
 function cloudPush(){
@@ -263,6 +265,7 @@ async function route(){
     if (sec==="written") return writtenList(SUB.units.flatMap(u=>u.written||[]), "All units", "#/"+sid+"/exam", parts[3]);
     if (sec==="calc") return calcList(SUB.units.flatMap(u=>u.calc||[]), "All units", "#/"+sid+"/exam");
     if (sec==="gaps") return gapsPage();
+    if (sec==="papers") return papersPage(parts[3]);
     if (sec==="print") return printPage();
     return home("exam");
   }
@@ -727,6 +730,8 @@ function home(tab){
     for (const k of Object.keys(S.q)) if (k.startsWith(sid+":")) delete S.q[k];
     for (const k of Object.keys(S.w)) if (k.startsWith(sid+":")) delete S.w[k];
     for (const k of Object.keys(S.fc)) if (k.startsWith(sid+":")) delete S.fc[k];
+    for (const k of Object.keys(S.pp)) if (k.startsWith(sid+":")) delete S.pp[k];
+    injectPP(sid, SUB.units);
     S.rs=S.rs||{}; S.rs[sid]=Date.now();
     save(); route();
   },"Reset");
@@ -747,7 +752,9 @@ function examPane(pane){
   const terms = SUB.units.reduce((a,u)=>a+allTerms(u).length,0);
   const p1 = (S.p1[sid]||{qs:[]}).qs.length;
   const flags = SUB.units.reduce((a,u)=>a+(u.flags||[]).length,0) + (M.flags||[]).length;
+  const nP = (window.REV_PAPERN||{})[sid];
   const T = {
+    papers: nP?`<button class="tool hot" data-x="papers"><b>Past papers</b><span>${plural(nP,"paper")} · timed · marked</span></button>`:"",
     p1:   `<button class="tool hot" data-x="p1"><b>${esc((E.p1&&E.p1.title)||"Paper 1 pre-release")}</b><span>${p1?plural(p1,"question")+" added":"Add your own questions and write answers"}</span></button>`,
     calc: calcs.length?`<button class="tool" data-x="calc"><b>All calculations</b><span>${calcs.length}</span></button>`:"",
     mixed: mcq.length?`<button class="tool" data-x="mixed"><b>Mixed quiz</b><span>20 · every unit</span></button>`:"",
@@ -756,7 +763,7 @@ function examPane(pane){
     print: wr.length?`<button class="tool" data-x="print"><b>Print a paper</b><span>pick units · markscheme</span></button>`:"",
     gaps: flags?`<button class="tool" data-x="gaps"><b>Gaps in my notes</b><span>${flags}</span></button>`:""
   };
-  pane.innerHTML = `<div class="sec"><h2>Exam content</h2></div><div class="tools">${[...secs,"print"].map(s=>T[s]||"").join("")}</div>
+  pane.innerHTML = `<div class="sec"><h2>Exam content</h2></div><div class="tools">${["papers",...secs,"print"].map(s=>T[s]||"").join("")}</div>
    ${(E.papers||[]).length?`<div class="sec"><h2>The papers</h2>${E.papersSource?`<span class="mute">${esc(E.papersSource)}</span>`:""}</div><div class="card" style="overflow-x:auto"><table><tr><th>Paper</th><th>Time</th><th>Marks</th><th>What's in it</th></tr>${E.papers.map(p=>`<tr><td><b>${esc(p.paper)}</b></td><td>${esc(p.time||"")}</td><td>${esc(p.marks||"")}</td><td>${fmt(p.what||"")}</td></tr>`).join("")}</table></div>`:""}
    ${(E.tips||[]).length?`<div class="sec"><h2>Exam technique from your notes</h2></div><div class="card"><ul class="npts" style="margin:0">${E.tips.map(t=>`<li>${fmt(t)}</li>`).join("")}</ul></div>`:""}`;
   pane.querySelectorAll("[data-x]").forEach(b=>b.onclick=()=>{
@@ -1111,7 +1118,7 @@ async function aiMark(q, ans){
   const subj=(DB.subjects.find(s=>s.id===S.subj)||{}).name||"";
   const scheme=bands ? q.bands.map((b,i)=>`${i}. [${b.r} marks] ${b.d.map(plain).join(" / ")}`).join("\n")
                      : q.ms.map((x,i)=>`${i}. ${plain(x)}`).join("\n");
-  const ctx=q.ctx?plain(q.ctx).slice(0,5000):"";
+  const ctx=q.ctx?plain(q.ctxAI||q.ctx).slice(0,5000):"";   // ctxAI: the same sources with their figures described in words
   const psy=S.subj==="psychology";   // psychology: also point out vague everyday words that have a precise psychology term
   const ask = bands
     ? `Return: band = the number of the band this answer reaches; mark = the mark inside that band's range you would give; notes = up to 3 short sentences, each naming one concrete thing that would lift it to the next band; feedback = one or two sentences on the single most useful fix.`
@@ -1295,6 +1302,123 @@ function writtenQ(q, list, label, back){
     const nq=$("#nq"); if (nq) nq.onclick=()=>go(listHash+"/"+encodeURIComponent(nx.id));
   }
   scrollTo(0,0);
+}
+
+/* ---------- past papers: sit a whole paper against the clock, then mark it ----------
+   S.pp["<sid>:<paper id>"] = {t, st:"sit"|"done", used:seconds, end, ans:{}, got:{}, ai:{}, wd:{}, hist:[[finished,total]]}, synced per subject.
+   A paper's questions join the question bank only once it has been sat (injectPP), so the daily draw can't spoil a paper. */
+const ppSat=r=>!!(r&&(r.st==="done"||(r.hist||[]).length));
+const ppTotal=r=>Object.values(r&&r.got||{}).reduce((a,b)=>a+b,0);
+const ppGrade=(p,n)=>Object.keys(p.bounds||{}).sort((a,b)=>b-a).find(g=>n>=p.bounds[g])||null;
+const ppId=(p,q)=>"pp-"+p.id+"-"+q.id;
+const ppUnit=(units,q)=>units.find(u=>(u.subtopics||[]).some(t=>t.id===q.s))||units[0];
+const ppSrcs=(p,q)=>(q.src||[]).map(id=>(p.sources||[]).find(s=>s.id===id)).filter(Boolean);
+const srcHtml=s=>`<div class="ppsrc"><h3>${esc(s.t)}</h3>${s.html}${s.img?`<img src="${s.img}" alt="${esc(s.alt||"")}">`:""}</div>`;
+// a paper question in the same shape as a question-bank one, for the AI marker and the bank
+const ppQ=(p,q)=>({id:ppId(p,q), pp:1, q:q.q.replace(/\*\*/g,""), m:q.m, ct:p.title+" · "+(q.ct||"Q"+q.n), s:q.s, ...(q.bands?{bands:q.bands}:{ms:q.ms}),
+  ctx:ppSrcs(p,q).map(srcHtml).join(""), ctxHtml:1, ctxAI:ppSrcs(p,q).map(s=>`${s.t}: ${s.html.replace(/<\/(td|th|li|p)>/g," | ")}${s.alt?` [Figure: ${s.alt}]`:""}`).join("\n"),
+  tip:(q.guide||[]).length?"the markscheme says a good answer may include (not limited to): "+q.guide.join(" / "):""});
+function injectPP(sid, units){
+  for (const u of units) if (u.written&&u.written.some(q=>q.pp)) u.written=u.written.filter(q=>!q.pp);
+  for (const [k,p] of Object.entries(PAPERS)) if (k.startsWith(sid+":")&&ppSat(S.pp[k]))
+    for (const q of p.questions){ const u=ppUnit(units,q); (u.written=u.written||[]).push({...ppQ(p,q), unit:u.file}); }
+  delete TWINS[sid];
+}
+const hms=s=>{ s=Math.max(0,Math.round(s)); return Math.floor(s/3600)+":"+String(Math.floor(s/60)%60).padStart(2,"0")+":"+String(s%60).padStart(2,"0"); };
+function papersPage(id){
+  const sid=S.subj, base=`#/${sid}/exam/papers`, k=sid+":"+id;
+  if (id && PAPERS[k]){ const st=(S.pp[k]||{}).st; return st==="sit"?paperSit(k):st==="done"?paperMarks(k):paperStart(k); }
+  const list=Object.entries(PAPERS).filter(([x])=>x.startsWith(sid+":"));
+  app.innerHTML=`<button class="back" id="bk">← ${esc(SUB.meta.name)}</button><div class="thead"><h1>Past papers</h1></div>
+    <div class="qlist">${list.map(([x,p])=>{ const r=S.pp[x]||{}, all=[...(r.hist||[]).map(h=>h[1]), ...(r.st==="done"&&p.questions.every(q=>r.got[q.id]!=null)?[ppTotal(r)]:[])], best=all.length?Math.max(...all):null, g=best!=null&&ppGrade(p,best);
+      return `<div class="qrow"><div class="g"><b>${esc(p.title)}</b>${best!=null?` <span class="score">best ${best}/${p.marks}${g?` · grade ${g}`:""}</span>`:""}<div>${p.time} min · ${p.marks} marks · ${plural(p.questions.length,"question")}</div></div><button class="btn sm" data-p="${esc(p.id)}">${r.st==="sit"?"continue":r.st==="done"?"marks":"open"}</button></div>`; }).join("")}</div><div id="fb"></div>`;
+  $("#bk").onclick=()=>go(`#/${sid}/exam`);
+  app.querySelectorAll("[data-p]").forEach(b=>b.onclick=()=>go(base+"/"+encodeURIComponent(b.dataset.p)));
+  if (!MS_OK) msLockBox();
+  scrollTo(0,0);
+}
+function paperStart(k){
+  const p=PAPERS[k], sid=S.subj;
+  app.innerHTML=`<button class="back" id="bk">← Past papers</button><div class="card" style="margin-top:8px"><h1>${esc(p.title)}</h1>
+    <p class="mute">${p.time} minutes · ${p.marks} marks · ${plural(p.questions.length,"question")}</p><p>${esc(p.intro||"")}</p>
+    <p class="hint">The clock only runs while the paper is open, and you can pause it. Answers save as you type.</p>
+    <div class="actions"><span></span><button class="btn" id="st">Start the clock</button></div></div>`;
+  $("#bk").onclick=()=>go(`#/${sid}/exam/papers`);
+  $("#st").onclick=()=>{ S.pp[k]={...(S.pp[k]||{}), st:"sit", used:0, ans:{}, got:{}, ai:{}, wd:{}, t:Date.now()}; save(); paperSit(k, true); };
+  scrollTo(0,0);
+}
+function paperSit(k, running){
+  const p=PAPERS[k], sid=S.subj, R=()=>S.pp[k], shown=new Set();   // R(): sync may swap the saved object, so always look it up
+  app.innerHTML=`<div class="ppbar"><b>${esc(p.title)}</b><span id="clk"></span><span class="row"><button class="btn ghost sm" id="ps"></button><button class="btn sm" id="fin">Finish</button></span></div>
+    <div id="pbody">${p.questions.map(q=>{ const src=ppSrcs(p,q).filter(s=>!shown.has(s.id)); src.forEach(s=>shown.add(s.id));
+      return `${src.map(s=>`<div class="card ppcard">${srcHtml(s)}</div>`).join("")}<div class="card ppcard"><div class="qtext">${esc(q.n)}. ${fmt(q.q)} <span class="mark">[${q.m}]</span></div>
+        <textarea class="ans" data-q="${esc(q.id)}" aria-label="Answer to question ${esc(q.n)}" style="min-height:${Math.min(420,90+q.m*24)}px">${esc(R().ans[q.id]||"")}</textarea><div class="hint" data-wc="${esc(q.id)}"></div></div>`; }).join("")}</div>
+    <div class="card" id="pwait"><p style="margin:0">Paused. The questions are hidden until you carry on.</p></div>`;
+  const wc=q=>{ const n=(R().ans[q.id]||"").trim().split(/\s+/).filter(Boolean).length; app.querySelector(`[data-wc="${q.id}"]`).textContent=n?plural(n,"word"):""; };
+  p.questions.forEach(q=>{ wc(q); app.querySelector(`textarea[data-q="${q.id}"]`).oninput=e=>{ const r=R(); r.ans[q.id]=e.target.value; r.t=Date.now(); wc(q); save(); }; });
+  let run=!!running, last=Date.now(), n=0; const bar=app.querySelector(".ppbar");
+  const draw=()=>{ const left=p.time*60-R().used, c=$("#clk"); c.textContent=left>=0?hms(left):"+"+hms(-left)+" over"; c.classList.toggle("low",left<600);
+    $("#ps").textContent=run?"Pause":"Carry on"; $("#pbody").hidden=!run; $("#pwait").hidden=run; };
+  const keep=()=>{ try{ localStorage.setItem(KEY,JSON.stringify(S)); }catch(e){} };
+  const tick=()=>{ const now=Date.now(), dt=(now-last)/1000; last=now; if (!run) return;
+    const was=R().used; R().used+=Math.min(dt,90);   // a sleeping laptop doesn't eat the exam time
+    if (was<p.time*60 && R().used>=p.time*60) toast("time's up: finish now, or carry on over time"); };
+  const iv=setInterval(()=>{ if (!document.body.contains(bar)||!R()||R().st!=="sit"){ clearInterval(iv); return; } tick(); draw(); if (++n%10===0) keep(); },1000);
+  $("#ps").onclick=()=>{ tick(); run=!run; R().t=Date.now(); save(); draw(); };
+  $("#fin").onclick=()=>{ const blank=p.questions.filter(q=>!(R().ans[q.id]||"").trim()).length;
+    confirmBox(blank?`Finish? ${plural(blank,"question")} left blank, which scores 0.`:"Finish the paper and mark it?",()=>{ tick(); const r=R(); r.st="done"; r.end=r.t=Date.now();
+      p.questions.forEach(q=>{ if (!(r.ans[q.id]||"").trim()) ppMark(k,q,0,true); });
+      injectPP(sid, SUB.units); save(); clearInterval(iv); paperMarks(k); },"Finish"); };
+  draw(); scrollTo(0,0);
+}
+/* save one question's mark: in the paper, in S.w (weak topics) and in today's totals. A later change corrects it instead of counting twice. */
+function ppMark(k, q, got, blank){
+  const p=PAPERS[k], sid=k.slice(0,k.indexOf(":")), r=S.pp[k], key=qk(sid,ppId(p,q)), old=S.w[key]||{}, now=Date.now();
+  const first=r.got[q.id]==null, unit=ppUnit(DB.subj[sid].units,q).file; r.wd=r.wd||{};
+  r.got[q.id]=got; r.t=now;
+  if (first){ r.wd[q.id]=now; S.w[key]={ans:r.ans[q.id]||"", best:Math.max(old.best||0,got), last:got, n:(old.n||0)+1, miss:[], pb:old.best||0, t:now, dt:now};
+    if (!blank){ bump("w"); bump("wm",q.m); } accLog(sid,unit,{wm:q.m,wg:got}); }
+  else if (old.dt===r.wd[q.id]){ if (dayKey(new Date(old.dt))===dayKey()) accLog(sid,unit,{wg:got-old.last});
+    S.w[key]={...old, best:Math.max(old.pb||0,got), last:got, t:now}; }
+  DIRTY.add(sid); save();
+}
+function paperMarks(k){
+  const p=PAPERS[k], sid=S.subj, R=()=>S.pp[k], busy=new Set(), err={};
+  app.innerHTML=`<button class="back" id="bk">← Past papers</button><div class="card" style="margin-top:8px" id="pph"></div>${p.questions.map(q=>`<div class="card ppcard" data-card="${esc(q.id)}"></div>`).join("")}`;
+  $("#bk").onclick=()=>go(`#/${sid}/exam/papers`);
+  const page=app.querySelector("#pph"), alive=()=>document.body.contains(page);
+  const head=()=>{ const r=R(), left=p.questions.filter(q=>r.got[q.id]==null), tot=ppTotal(r), g=ppGrade(p,tot), over=r.used-p.time*60;
+    page.innerHTML=`<div class="row" style="justify-content:space-between"><div><h1>${esc(p.title)}</h1><p class="mute" style="margin:2px 0 0">${hms(r.used)} used${over>0?` · ${hms(over)} over time`:""}</p></div>
+      <div class="pptot"><b>${left.length?"–":tot}</b>/${p.marks}</div></div>
+      <p>${left.length?`${plural(left.length,"question")} still to mark. Use AI mark, or set the marks yourself from the markscheme.`:g?`About a grade ${g} <span class="mute">(${esc(p.boundsFrom||"official boundaries")})</span>`:"No grade boundaries known for this paper."}</p>
+      <div class="actions"><button class="btn ghost sm" id="ag">sit it again</button>${left.length?`<button class="btn" id="ai" ${busy.size?"disabled":""}>${busy.size?"marking…":"AI mark"}</button>`:""}</div>`;
+    $("#ag").onclick=()=>confirmBox("Sit it again? Your total is kept, but these answers and marks are cleared.",()=>{ const r=R(), done=p.questions.every(q=>r.got[q.id]!=null);
+      S.pp[k]={hist:[...(r.hist||[]),...(done?[[r.end,ppTotal(r)]]:[])], t:Date.now()}; injectPP(sid,SUB.units); save(); paperStart(k); },"Clear");
+    const b=$("#ai"); if (b) b.onclick=runAI; };
+  const card=q=>{ const r=R(), got=r.got[q.id], a=(r.ai||{})[q.id], el=app.querySelector(`[data-card="${q.id}"]`), ans=(r.ans[q.id]||"").trim();
+    el.innerHTML=`<div class="row" style="justify-content:space-between;align-items:flex-start;flex-wrap:nowrap"><div class="qtext" style="margin:0">${esc(q.n)}. ${fmt(q.q)}</div>
+        <div class="ppset"><button class="btn ghost sm" data-d="-1" aria-label="one mark less">−</button><b>${got==null?"–":got}/${q.m}</b><button class="btn ghost sm" data-d="1" aria-label="one mark more">+</button></div></div>
+      <div class="ctx">${ans?esc(ans):"<i>left blank</i>"}</div>
+      ${busy.has(q.id)?`<p class="hint">marking…</p>`:err[q.id]?`<p class="hint" style="color:var(--bad)">${esc(err[q.id])}</p>`:""}
+      ${a?`<div class="aifb"><p class="lab">AI examiner · ${a.mark}/${q.m}</p><p>${esc(a.feedback||"")}</p>${(a.notes||[]).length?`<ul class="ainotes">${a.notes.map(n=>`<li>${esc(n)}</li>`).join("")}</ul>`:""}
+        ${a.upgrade?`<details><summary class="lab" style="cursor:pointer">Your answer, upgraded</summary><p class="upg">${wordDiff(ans,a.upgrade)}</p></details>`:""}</div>`:""}
+      <details class="ppms"><summary class="lab">Markscheme</summary>${q.bands?`<table>${q.bands.map(b=>`<tr><th>${esc(b.r)}</th><td>${b.d.map(fmt).join("<br>")}</td></tr>`).join("")}</table>`:`<ul>${q.ms.map(x=>`<li>${fmt(x)}</li>`).join("")}</ul>`}
+        ${(q.guide||[]).length?`<ul>${q.guide.map(x=>`<li>${fmt(x)}</li>`).join("")}</ul>`:""}</details>
+      ${ppSrcs(p,q).length?`<details class="ppms"><summary class="lab">${esc(ppSrcs(p,q).map(s=>s.t).join(", "))}</summary>${ppSrcs(p,q).map(srcHtml).join("")}</details>`:""}`;
+    el.querySelectorAll("[data-d]").forEach(b=>b.onclick=()=>{ const n=Math.max(0,Math.min(q.m,(got||0)+ +b.dataset.d)), open=[...el.querySelectorAll("details")].map(d=>d.open); ppMark(k,q,n); card(q); head();
+      el.querySelectorAll("details").forEach((d,i)=>d.open=open[i]); }); };
+  async function runAI(){
+    if (!aiKey()) return aiBox(runAI);
+    const todo=p.questions.filter(q=>R().got[q.id]==null&&!busy.has(q.id)); todo.forEach(q=>{ busy.add(q.id); delete err[q.id]; card(q); }); head();
+    const next=async()=>{ const q=todo.shift(); if (!q) return;
+      try{ const x=ppQ(p,q), o=await aiMark({...x, models:["-"]}, R().ans[q.id].trim());   // models set = don't write a long model answer
+        let mark; if (q.bands){ const b=q.bands[o.band], lo=parseInt(b.r)||0; mark=Math.max(lo,Math.min(b.top,o.mark|0)); } else mark=Math.min(q.m,o.awarded.length);
+        const r=R(); (r.ai=r.ai||{})[q.id]={mark, feedback:o.feedback, notes:(o.notes||[]).slice(0,3), upgrade:o.upgrade}; if (r.got[q.id]==null) ppMark(k,q,mark); else save(); }
+      catch(e){ err[q.id]=e.message||String(e); }
+      busy.delete(q.id); if (alive()){ card(q); head(); } return next(); };
+    await Promise.all([next(),next(),next()]);
+  }
+  head(); p.questions.forEach(card); scrollTo(0,0);
 }
 
 /* ---------- calculations list ---------- */

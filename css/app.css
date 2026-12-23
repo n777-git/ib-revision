@@ -503,3 +503,17 @@ details.cpat{display:block}
 .wgrid i{display:block;width:auto;height:auto;aspect-ratio:1;border-radius:2px}
 @media(max-width:759px){.workall{grid-template-columns:minmax(0,1fr)}}
 .sech .since{font-size:12px;font-weight:400;letter-spacing:0;text-transform:none;color:var(--mute)}
+/* past papers */
+.ppbar{position:sticky;top:calc(var(--toph,57px) + 6px);z-index:6;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:9px 14px;margin-bottom:12px;background:#1d1d1b;border:1px solid var(--ring);border-radius:var(--r);box-shadow:var(--halo)}
+.ppbar b{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#clk{font-size:18px;font-weight:700;font-variant-numeric:tabular-nums;white-space:nowrap}#clk.low{color:var(--warn)}
+.ppbar .row{flex-wrap:nowrap}
+.ppcard{margin-top:12px}
+.ppsrc h3{margin:0 0 6px;font-size:15px}.ppsrc p{margin:0 0 10px}.ppsrc .cap{font-weight:600;font-size:14px}.ppsrc ul{margin:0 0 10px;padding-left:20px}
+.ppsrc img{display:block;width:100%;max-width:624px;height:auto;border-radius:6px;background:#fff}
+.ppsrc table,.ppms table{border-collapse:collapse;margin:0 0 12px;font-size:14px}
+.ppsrc td,.ppsrc th,.ppms td,.ppms th{border:1px solid var(--line);padding:5px 10px;text-align:left;vertical-align:top}
+.ctx .ppsrc{white-space:normal}.ctx .ppsrc+.ppsrc{margin-top:14px}
+.ppset{display:flex;align-items:center;gap:8px;flex:none}.ppset b{min-width:44px;text-align:center;font-variant-numeric:tabular-nums}
+.pptot{font-size:18px;color:var(--mute);white-space:nowrap}.pptot b{font-size:32px;color:var(--ink)}
+.ppms{margin-top:10px}.ppms summary{cursor:pointer}.ppms ul{margin:6px 0;padding-left:20px}.ppms table{margin-top:8px}
