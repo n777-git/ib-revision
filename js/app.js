@@ -642,7 +642,7 @@ async function akCards(sid){   // every site flashcard for one subject, shaped a
   const tag=t=>String(t).replace(/[\s:"]+/g,"_");
   return sub.units.flatMap(u=>deck(u,sid).map(c=>({key:c.key, deck:`IB::${clean(s.name)}::${clean((u.code?u.code+" ":"")+u.name)}`,
     tags:["ib-revision", `ib::${sid}::${tag(c.s||u.code||u.file)}`],
-    f:{Front:fmt(c.f), Back:sid!=="psychology"&&c.b.length>250?`<div style="text-align:left">${fmt(c.b)}</div>`:fmt(c.b), Where:esc(akWhere(s,u)), Key:c.key}})));
+    f:{Front:fmt(c.f), Back:c.b.length>250?`<div style="text-align:left">${fmt(c.b)}</div>`:fmt(c.b), Where:esc(akWhere(s,u)), Key:c.key}})));
 }
 async function akSendBox(){
   const counts={}; for (const s of DB.subjects) counts[s.id]=(await akCards(s.id)).length;
@@ -1039,7 +1039,7 @@ function flashcards(u){
     app.innerHTML=`<button class="back" id="bk">← ${esc(u.name)}</button>
      <div class="row between" style="margin-top:8px"><h2>Flashcards</h2><span class="mute small">${nk}/${all.length} known</span></div>
      <div class="row" style="margin-top:10px"><button class="btn sm ${mode==="all"?"":"ghost"}" data-m="all">All cards</button><button class="btn sm ${mode==="left"?"":"ghost"}" data-m="left">Not known yet</button></div>
-     <div class="fc-wrap"><button class="fc ${flip?"flip":""} ${c.b.length>320?"long":""}" id="fc"><div class="fc-in"><div class="fc-f"><span class="tag">${esc(akWhere(DB.subjects.find(x=>x.id===S.subj),u))}</span><p>${fmt(c.f)}</p><span class="hint">Tap to flip</span></div><div class="fc-b"><p>${fmt(c.b)}</p></div></div></button></div>
+     <div class="fc-wrap"><button class="fc ${flip?"flip":""} ${c.b.length>165||c.b.split("\n").length>4?"long":""}" id="fc"><div class="fc-in"><div class="fc-f"><span class="tag">${esc(akWhere(DB.subjects.find(x=>x.id===S.subj),u))}</span><p>${fmt(c.f)}</p><span class="hint">Tap to flip</span></div><div class="fc-b"><p>${fmt(c.b)}</p></div></div></button></div>
      <p class="hint" style="text-align:center">${i+1} of ${list.length}${known(c)?" · marked known":""}</p>
      <div class="fc-nav"><button class="btn ghost" id="pv">←</button><button class="btn ghost" id="ag">Still learning</button><button class="btn" id="ok">Got it ✓</button><button class="btn ghost" id="nx">→</button></div>`;
     $("#bk").onclick=()=>go(base);
