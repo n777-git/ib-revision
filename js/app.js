@@ -1161,9 +1161,10 @@ ${psy?`words = up to 6 places where you used a vague or everyday word or phrase 
 function pracNote(q){
   if (!/class practical/i.test(q.q||"")) return "";
   const design=/design/i.test(q.ct||"");
-  if (q.s==="Specimen P2") return "“Your class practical” here means your interview or focus group one (health and well-being). In the real paper, questions 1–4 are all about the same practical, and question 1 names the method."+(design?" So keep the topic of that interview, but plan an observation of it.":"");
-  if (design) return "You're designing a new study here, not describing one you did. If the question doesn't give a topic, use the topic of one of your own practicals.";
-  return "Use whichever of your four practicals fits: experiment (learning and cognition), observation (human development), interview or focus group (health and well-being) or survey (human relationships). The real exam tells you which one.";
+  if (q.s==="Specimen P2") return design ? "Think of what you asked people about in your class interview or focus group, e.g. exam stress. Now plan a new study on that same topic where you watch people instead of asking them questions. Can't remember your topic? Practise with exam stress."
+    : "This is about the interview or focus group you did in class (health and well-being unit). Can't remember it? Practise with a made-up one about exam stress, but use your real one in the exam.";
+  if (design) return "Make up a new study here: it doesn't have to be one you did in class. If the question gives no topic, choose one, e.g. exam stress.";
+  return "Pick one study you did in class that fits this question: your experiment, observation, interview or survey. In the real exam, the question tells you which one to use.";
 }
 
 /* ---------- ask about the markscheme: a short chat under a marked question ----------
