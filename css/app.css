@@ -520,3 +520,10 @@ details.cpat{display:block}
 .pptot{font-size:18px;color:var(--mute);white-space:nowrap}.pptot b{font-size:32px;color:var(--ink)}
 .ppms{margin-top:10px}.ppms summary{cursor:pointer}.ppms ul{margin:6px 0;padding-left:20px}.ppms table{margin-top:8px}
 .ppopts{display:grid;gap:8px;margin-top:12px}.ppopts .opt.on{border-color:var(--acc);background:var(--acc-soft)}
+/* note under a question, and the markscheme chat */
+.pnote{margin:8px 0 0;padding-left:10px;border-left:2px solid var(--line);font-size:14.5px;line-height:1.5;color:var(--ink2)}
+.ask{margin-top:16px;padding-top:12px;border-top:1px solid var(--line)}.ask>.lab{margin:0 0 8px}
+.askm{display:grid;gap:8px;justify-items:start}.askm:not(:empty){margin-bottom:10px}.askm .hint{margin:0}
+.asku,.aska{max-width:88%;padding:9px 12px;border-radius:12px;line-height:1.5;overflow-wrap:anywhere}
+.asku{justify-self:end;background:var(--sunk);border:1px solid var(--ring)}.aska{background:var(--acc-soft)}
+.askf{display:flex;gap:8px}.askin{flex:1;min-width:0;padding:9px 12px;border-radius:9px;border:1px solid var(--ring);background:var(--bg);color:var(--ink);font:inherit;font-size:16px}

@@ -1096,21 +1096,22 @@ function aiBox(then){
   m.querySelector("[data-y]").onclick=()=>{ const k=m.querySelector("#aik").value.trim(); if (!k) return; localStorage.setItem(AIK,k); m.remove(); toast("AI marking on"); if (then) then(); };
 }
 const EXAMINER="You are an experienced, strict but fair IB examiner. Mark exactly as the markscheme says: credit a point only when the answer clearly makes it (equivalent wording is fine; vague, implied or merely listed ideas are not). Never award more than the question's marks. Speak to the student as \"you\", briefly and concretely.";
-/* one Messages API call that must return JSON with exactly these properties */
-async function aiCall(system, user, props, max=4000){
+/* one Messages API call: returns the text of the reply. props = the reply must be JSON with exactly these properties */
+async function aiPost(system, messages, props, max){
   const res=await fetch("https://api.anthropic.com/v1/messages",{method:"POST",headers:{
       "content-type":"application/json","x-api-key":aiKey(),"anthropic-version":"2026-10-21",
       "anthropic-beta":"server-side-fallback-2026-07-01","anthropic-dangerous-direct-browser-access":"true"},
     body:JSON.stringify({model:AIM, max_tokens:max, fallbacks:"default",
-      output_config:{effort:"low", format:{type:"json_schema", schema:{type:"object", properties:props, required:Object.keys(props), additionalProperties:false}}},
-      system, messages:[{role:"user",content:user}]})});
+      output_config:{effort:"low", ...(props?{format:{type:"json_schema", schema:{type:"object", properties:props, required:Object.keys(props), additionalProperties:false}}}:{})},
+      system, messages})});
   const j=await res.json().catch(()=>({}));
   if (!res.ok) throw new Error(res.status===401?"that API key didn't work":(j.error&&j.error.message)||("error "+res.status));
   if (j.stop_reason==="refusal") throw new Error("Claude declined this one");
   if (j.stop_reason==="max_tokens") throw new Error("the answer was cut off: try again");
-  const t=(j.content||[]).find(c=>c.type==="text"); if (!t) throw new Error("no answer came back");
-  return JSON.parse(t.text);
+  const t=(j.content||[]).filter(c=>c.type==="text").map(c=>c.text).join(""); if (!t.trim()) throw new Error("no answer came back");
+  return t;
 }
+const aiCall=async(system, user, props, max=4000)=>JSON.parse(await aiPost(system, [{role:"user",content:user}], props, max));
 /* the upgraded answer with the words the AI added highlighted (word-level LCS against your answer) */
 function wordDiff(a, b){
   const A=a.split(/\s+/).filter(Boolean), B=b.split(/\s+/).filter(Boolean), n=A.length, m=B.length;
@@ -1134,7 +1135,7 @@ async function aiMark(q, ans){
     : `Return: awarded = the numbers of the markscheme points this answer clearly makes; notes = for each markscheme point in order, one short sentence: quote the few words that earned it, or say what was missing; feedback = one or two sentences on the single most useful fix (a missed demand of the command term, a point too vague to credit, or far more words than the marks need).`;
   const user=`Subject: IB ${subj}
 Question (${q.m} marks): ${plain(q.q)}
-${ctx?`Source / context: ${ctx}\n`:""}${bands?"Markbands":"Markscheme points"} (numbered from 0):
+${pracNote(q)?`Note: ${pracNote(q)}\n`:""}${ctx?`Source / context: ${ctx}\n`:""}${bands?"Markbands":"Markscheme points"} (numbered from 0):
 ${scheme}
 ${q.tip?`Examiner tip: ${plain(q.tip)}\n`:""}
 Student answer:
@@ -1153,6 +1154,66 @@ ${psy?`words = up to 6 places where you used a vague or everyday word or phrase 
   if (bands) o.band=Math.max(0,Math.min(q.bands.length-1,o.band|0));
   else o.awarded=[...new Set((o.awarded||[]).filter(i=>Number.isInteger(i)&&i>=0&&i<q.ms.length))];
   return {...o, ans, at:Date.now()};
+}
+
+/* "your class practical": the real Paper 2 Section A names one method and all four questions are about that practical.
+   Bank questions lose that, so say which practical is meant. */
+function pracNote(q){
+  if (!/class practical/i.test(q.q||"")) return "";
+  const design=/design/i.test(q.ct||"");
+  if (q.s==="Specimen P2") return "“Your class practical” here means your interview or focus group one (health and well-being). In the real paper, questions 1–4 are all about the same practical, and question 1 names the method."+(design?" So keep the topic of that interview, but plan an observation of it.":"");
+  if (design) return "You're designing a new study here, not describing one you did. If the question doesn't give a topic, use the topic of one of your own practicals.";
+  return "Use whichever of your four practicals fits: experiment (learning and cognition), observation (human development), interview or focus group (health and well-being) or survey (human relationships). The real exam tells you which one.";
+}
+
+/* ---------- ask about the markscheme: a short chat under a marked question ----------
+   Kept with the answer in S.w[key].chat = [{u:1,x:your question},{x:reply},...] (last 20, synced per subject). Every question sends
+   the question, markscheme, your current answer and the current mark again, so it can also judge an answer you've just changed. */
+const ASKING=new Set();   // questions waiting for a reply
+function askBox(el, sid, q, key, ans, mark){
+  const chat=()=>(S.w[key]&&S.w[key].chat)||[];
+  el.className="ask";
+  el.innerHTML=`<p class="lab">Ask about this markscheme</p><div class="askm" aria-live="polite"></div>
+    <form class="askf"><input class="askin" aria-label="Ask about this markscheme" placeholder="e.g. what does this mean?" autocomplete="off" maxlength="1000"><button class="btn ghost sm">ask</button></form>`;
+  const box=el.querySelector(".askm"), inp=el.querySelector(".askin"), btn=el.querySelector("button");
+  const draw=(pend,err)=>{
+    box.innerHTML=chat().map(m=>`<div class="${m.u?"asku":"aska"}">${fmt(m.x)}</div>`).join("")+(pend?`<div class="asku">${fmt(pend)}</div><p class="hint">thinking…</p>`:"")
+      +(err?`<p class="hint" style="color:var(--bad)">${esc(err)}</p>`:"")+(chat().length&&!pend?`<button type="button" class="linkb small" data-clear>clear chat</button>`:"");
+    btn.disabled=!!pend;
+    const c=box.querySelector("[data-clear]"); if (c) c.onclick=()=>{ const r={...S.w[key], t:Date.now()}; delete r.chat; S.w[key]=r; DIRTY.add(sid); save(); draw(); };
+  };
+  const ask=async()=>{
+    const x=inp.value.trim(); if (!x||ASKING.has(key)) return;
+    if (!aiKey()) return aiBox(ask);
+    ASKING.add(key); inp.value=""; draw(x);
+    try {
+      let h=chat().slice(-12); while (h.length&&!h[0].u) h=h.slice(1);
+      const reply=(await aiPost(askSystem(sid,q,ans(),mark()), [...h.map(m=>({role:m.u?"user":"assistant",content:m.x})),{role:"user",content:x}], null, 4000)).trim();
+      S.w[key]={...(S.w[key]||{best:0}), chat:[...chat(),{u:1,x},{x:reply}].slice(-20), t:Date.now()}; DIRTY.add(sid); save(); draw();
+    } catch(e){ draw("", e.message||String(e)); if (!inp.value) inp.value=x; }
+    finally { ASKING.delete(key); }
+  };
+  el.querySelector("form").onsubmit=e=>{ e.preventDefault(); ask(); };
+  draw();
+}
+function askSystem(sid, q, ans, mark){
+  const subj=(DB.subjects.find(s=>s.id===sid)||{}).name||sid, ctx=q.ctx?plain(q.ctxAI||q.ctx).slice(0,5000):"", note=pracNote(q);
+  return `You are an experienced IB ${subj} examiner and teacher. A student has marked an exam answer against the markscheme below and is asking you about the question, the markscheme or their mark.
+
+Answer exactly what they ask, in plain words, usually in 2 to 4 sentences. Explain any term they seem unsure of. Where it helps, give the exact words that would earn the point. They find long writing hard, so suggest the shortest wording that gets the mark.
+If they challenge a mark, reread their answer against that point: if they are right, say so and tell them to change the mark themselves (you can't); if not, say plainly what is missing.
+Say when you are giving general subject knowledge or your own reading of a vague markscheme point rather than what it says. Never invent details of their own class practicals, lessons or teacher: ask them instead.
+Write plain text, with **bold** only for a key term. No headings, tables or lists. Name markscheme points by what they say, not by number.
+
+Question (${q.m} marks): ${plain(q.q)}
+${note?`Note: ${note}\n`:""}${ctx?`Source / context: ${ctx}\n`:""}${q.bands?`Markbands:\n${q.bands.map(b=>`[${b.r} marks] ${b.d.map(plain).join(" / ")}`).join("\n")}`:`Markscheme points (any ${q.m} needed):\n${q.ms.map(x=>"- "+plain(x)).join("\n")}`}
+${q.tip?`Examiner tip: ${plain(q.tip)}\n`:""}
+Student's answer:
+"""
+${ans||"(left blank)"}
+"""
+
+${mark}`;
 }
 
 /* ---------- weekly pattern check: one AI call a week over the last 14 days of marked answers ----------
@@ -1225,7 +1286,7 @@ function writtenQ(q, list, label, back){
   app.innerHTML=`<button class="back" id="bk">← ${esc(label)} written questions</button>
    <div class="card" style="margin-top:8px"><div class="row"><span class="tag acc">${esc(q.s||"")}</span><span class="tag">${q.m} marks</span>${q.ai?`<span class="tag">AI-written</span>`:""}${q.ct?`<span class="tag">${esc(q.ct)}</span>`:""}</div>
    ${q.ctx?`<div class="ctx">${q.ctxTitle?`<b>${esc(q.ctxTitle)}</b>`:""}${q.ctxHtml?q.ctx:fmt(q.ctx)}</div>`:(q.ctxTitle?`<div class="ctx"><b>${esc(q.ctxTitle)}</b></div>`:"")}
-   <div class="qtext">${fmt(q.q)} <span class="mark">[${q.m}]</span></div><div id="tch" class="tch"></div>
+   <div class="qtext">${fmt(q.q)} <span class="mark">[${q.m}]</span></div>${pracNote(q)?`<p class="pnote">${esc(pracNote(q))}</p>`:""}<div id="tch" class="tch"></div>
    <textarea class="ans" id="ta" placeholder="Write your answer. Aim for ${q.m} clear, separate points…">${esc(prev&&prev.ans||"")}</textarea>
    <div class="hint" id="wc"></div><div id="fb"></div>
    <div class="actions"><span class="hint">${prev&&prev.n?`Best so far: ${prev.best}/${q.m}`:""}</span><span class="row"><button class="btn ghost" id="sub">mark it myself</button><button class="btn" id="ai">AI mark</button></span></div></div>`;
@@ -1246,6 +1307,8 @@ function writtenQ(q, list, label, back){
     try { const r=await aiMark(q, ans); S.w[key]={...(S.w[key]||{best:0}), ai:r}; save(); api(r); resave(true); }   // the AI's mark is saved straight away
     catch(e){ if (st) st.innerHTML=`<p class="hint" style="color:var(--bad)">${esc(e.message||String(e))}</p>`; }
   }
+  // what the chat is told about the mark: the AI marker's words plus the ticks as they are now
+  const askMark=now=>{ const r=S.w[key]&&S.w[key].ai; return `Current mark: ${now}${r&&r.ans===ta.value.trim()?`\nWhat the AI marker told them: ${[r.feedback,...(r.notes||[])].filter(Boolean).join(" ")}${r.upgrade?`\nUpgraded answer they were shown: ${r.upgrade}`:""}`:""}`; };
   const aiOut=(r,head)=>`<div class="aifb"><p class="lab">AI examiner · ${head}</p><p>${esc(r.feedback||"")}</p>
     ${(r.words||[]).length?`<div class="words"><p class="lab">More precise wording</p><ul>${r.words.map(w=>`<li><s>${esc(w.from)}</s> → <b>${esc(w.to)}</b>${w.why?` <span class="mute">· ${esc(w.why)}</span>`:""}</li>`).join("")}</ul></div>`:""}
     ${r.upgrade?`<details style="margin-top:6px" open><summary class="lab" style="cursor:pointer">Your answer, upgraded (added words highlighted)</summary><p class="upg">${wordDiff(r.ans||"", r.upgrade)}</p></details>`:""}
@@ -1257,9 +1320,10 @@ function writtenQ(q, list, label, back){
       ${!ta.value.trim()?`<p style="color:var(--bad)">You left this blank. Try writing something first: it sticks better.</p>`:""}
       <div id="aist"></div>
       <div class="ms">${q.bands.map((b,i)=>`<button class="msi" data-i="${i}"><span class="box">${esc(b.r)}</span><span>${b.d.map(fmt).join("<br>")}</span></button>`).join("")}</div>
-      ${(q.models||[]).length?`<details style="margin-top:10px"><summary class="lab" style="cursor:pointer">Sample answers at each mark (${q.models.length})</summary>${q.models.map(m=>`<div class="ctx" style="white-space:pre-line;margin-top:8px">${fmt(m)}</div>`).join("")}</details>`:""}</div>`;
+      ${(q.models||[]).length?`<details style="margin-top:10px"><summary class="lab" style="cursor:pointer">Sample answers at each mark (${q.models.length})</summary>${q.models.map(m=>`<div class="ctx" style="white-space:pre-line;margin-top:8px">${fmt(m)}</div>`).join("")}</details>`:""}<div id="ask"></div></div>`;
     const btn=$("#sub"), aib=$("#ai"); aib.remove(); btn.className="btn"; btn.textContent="Pick a band"; btn.disabled=true;
     let got=null;
+    askBox($("#ask"), sid, q, key, ()=>ta.value.trim(), ()=>askMark(pick?`${got}/${q.m}, in the ${pick.r} band`:"not marked yet"));
     const choose=(i,mark)=>{ app.querySelectorAll(".msi").forEach(x=>x.classList.toggle("on",+x.dataset.i===i)); pick=q.bands[i];
       got=mark??pick.top; btn.disabled=false; btn.textContent=`Save ${got}/${q.m} →`; };
     app.querySelectorAll(".msi").forEach(b=>b.onclick=()=>choose(+b.dataset.i));
@@ -1277,7 +1341,8 @@ function writtenQ(q, list, label, back){
       <div class="ms">${q.ms.map((x,i)=>`<button class="msi" data-i="${i}"><span class="box"></span><span>${fmt(x)}${prev&&prev.miss&&prev.miss.includes(i)?` <span class="tag">missed last time</span>`:""}<small class="why"></small></span></button>`).join("")}</div>
       ${q.tip?`<p style="margin-top:10px"><span class="lab">Tip</span><br>${fmt(q.tip)}</p>`:""}
       ${q.model?`<details style="margin-top:10px"><summary class="lab" style="cursor:pointer">Model answer</summary><p style="white-space:pre-line">${fmt(q.model)}</p></details>`:""}
-      <p class="hint">${q.ms.length} points listed for ${q.m} marks${q.ms.length>q.m?": you only need "+q.m:""}.</p></div>`;
+      <p class="hint">${q.ms.length} points listed for ${q.m} marks${q.ms.length>q.m?": you only need "+q.m:""}.</p><div id="ask"></div></div>`;
+    askBox($("#ask"), sid, q, key, ()=>ta.value.trim(), ()=>askMark(`${Math.min(ticks.size,q.m)}/${q.m}. Points ticked: ${[...ticks].map(i=>plain(q.ms[i])).join(" | ")||"none"}`));
     const btn=$("#sub"), aib=$("#ai"); btn.className="btn";
     const upd=()=>btn.textContent=`Save ${Math.min(ticks.size,q.m)}/${q.m} →`; upd();
     aib.className="btn ghost"; aib.onclick=()=>{ if(!ta.value.trim()) return toast("write an answer first"); if(!aiKey()) return aiBox(runAI); runAI(); };
@@ -1429,7 +1494,8 @@ function paperMarks(k){
         ${a.upgrade?`<details><summary class="lab" style="cursor:pointer">Your answer, upgraded</summary><p class="upg">${wordDiff(ans,a.upgrade)}</p></details>`:""}</div>`:""}
       <details class="ppms"><summary class="lab">Markscheme</summary>${q.bands?`<table>${q.bands.map(b=>`<tr><th>${esc(b.r)}</th><td>${b.d.map(fmt).join("<br>")}</td></tr>`).join("")}</table>`:`<ul>${q.ms.map((x,i)=>`<li>${a&&a.aw&&a.aw.includes(i)?`<span style="color:var(--ok)">✓</span> `:""}${fmt(x)}</li>`).join("")}</ul><p class="hint">${q.ms.length>q.m?`Any ${q.m} of these points.`:""}${q.tip?` ${esc(q.tip)}`:""}</p>`}
         ${(q.guide||[]).length?`<ul>${q.guide.map(x=>`<li>${fmt(x)}</li>`).join("")}</ul>`:""}</details>
-      ${ppSrcs(p,q).length?`<details class="ppms"><summary class="lab">${esc(ppSrcs(p,q).map(s=>s.t).join(", "))}</summary>${ppSrcs(p,q).map(srcHtml).join("")}</details>`:""}`;
+      ${ppSrcs(p,q).length?`<details class="ppms"><summary class="lab">${esc(ppSrcs(p,q).map(s=>s.t).join(", "))}</summary>${ppSrcs(p,q).map(srcHtml).join("")}</details>`:""}${got!=null?`<div data-ask></div>`:""}`;
+    const ab=el.querySelector("[data-ask]"); if (ab) askBox(ab, sid, ppQ(p,q), qk(sid,ppId(p,q)), ()=>(R().ans[q.id]||"").trim(), ()=>`Current mark: ${R().got[q.id]}/${q.m}${a?`\nWhat the AI marker told them: ${[a.feedback,...(a.notes||[])].filter(Boolean).join(" ")}${a.upgrade?`\nUpgraded answer they were shown: ${a.upgrade}`:""}`:""}`);
     el.querySelectorAll("[data-d]").forEach(b=>b.onclick=()=>{ const n=Math.max(0,Math.min(q.m,(got||0)+ +b.dataset.d)), open=[...el.querySelectorAll("details")].map(d=>d.open); ppMark(k,q,n); card(q); head();
       el.querySelectorAll("details").forEach((d,i)=>d.open=open[i]); }); };
   async function runAI(){
