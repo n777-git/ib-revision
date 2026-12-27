@@ -827,14 +827,15 @@ function quizHead(){
 }
 function bindQuit(){ $("#quit").onclick=()=>confirmBox("Leave this quiz? Answers so far are saved.",()=>{ R=null; quitTo?go(quitTo):route(); },"Leave"); }
 function drawQ(){
+  R.locked=false;
   const it=R.items[R.i], u=SUB.units.find(x=>x.file===it.unit), sub=(u.subtopics||[]).find(s=>s.id===it.s);
   const tag=`<div class="row"><span class="tag acc">${esc(it.s||u.code)}</span><span class="tag">${esc(sub?sub.title:u.name)}</span>${it.m?`<span class="tag">${it.m} marks</span>`:""}</div>`;
   const ctx = it.ctx?`<div class="ctx">${fmt(it.ctx)}</div>`:"";
   if (it.kind==="calc"){
-    app.innerHTML=`${quizHead()}<div class="card">${tag}${ctx}<div class="qtext">${fmt(it.q)}</div><div id="tch" class="tch"></div>
+    app.innerHTML=`${quizHead()}<div class="card">${tag}${ctx}<div class="qtext">${fmt(it.q)}</div>
       <div class="calcin"><input class="in" id="in" inputmode="decimal" placeholder="Your answer" autocomplete="off">${it.u?`<span class="unitlbl">${esc(it.u)}</span>`:""}</div>
-      <div id="fb"></div><div class="actions"><span class="hint">Work it out on paper, then type the final number.</span><span class="row"><button class="btn ghost" id="skip">Show answer</button><button class="btn" id="sub">Check</button></span></div></div>`;
-    bindQuit(); termChips($("#tch"), plain(it.q)+" "+plain(it.ctx||""), S.subj);
+      <div id="fb"></div><div id="tch" class="tch"></div><div class="actions"><span class="hint">Work it out on paper, then type the final number.</span><span class="row"><button class="btn ghost" id="skip">Show answer</button><button class="btn" id="sub">Check</button></span></div></div>`;
+    bindQuit();
     const inp=$("#in"); inp.focus();
     inp.onkeydown=e=>{ if(e.key==="Enter") $("#sub")&&$("#sub").click(); };
     $("#sub").onclick=()=>{ const v=parseFloat(inp.value.replace(/[,£$€%\s]/g,"")); if(isNaN(v)) return inp.focus(); calcAnswer(it,v); };
@@ -843,15 +844,16 @@ function drawQ(){
   }
   const order = it.keep ? it.o.map((_,k)=>k) : shuffle(it.o.map((_,k)=>k));
   R.order=order;
-  app.innerHTML=`${quizHead()}<div class="card">${tag}${ctx}<div class="qtext">${fmt(it.q)}</div><div id="tch" class="tch"></div>
+  app.innerHTML=`${quizHead()}<div class="card">${tag}${ctx}<div class="qtext">${fmt(it.q)}</div>
     <div class="opts">${order.map((k,ix)=>`<button class="opt" data-k="${k}"><span class="k">${L[ix]}</span><span>${fmt(it.o[k])}</span></button>`).join("")}</div>
-    <div id="fb"></div><div class="actions"><span class="hint">Tip: keys A–D, Enter for next</span><button class="btn" id="nx" style="display:none">${R.i+1<R.items.length?"Next →":"See results →"}</button></div></div>`;
-  bindQuit(); termChips($("#tch"), plain(it.q)+" "+plain(it.ctx||"")+" "+it.o.map(plain).join(" "), S.subj);
+    <div id="fb"></div><div id="tch" class="tch"></div><div class="actions"><span class="hint">Tip: keys A–D, Enter for next</span><button class="btn" id="nx" style="display:none">${R.i+1<R.items.length?"Next →":"See results →"}</button></div></div>`;
+  bindQuit();
   app.querySelectorAll(".opt").forEach(b=>b.onclick=()=>mcqAnswer(+b.dataset.k));
   $("#nx").onclick=nextQ;
   document.onkeydown=e=>{ if(!R||R.items[R.i]!==it) return; const ix=L.indexOf(e.key.toUpperCase()); if(ix>=0&&ix<order.length&&!R.locked) mcqAnswer(order[ix]); else if(e.key==="Enter"&&R.locked) nextQ(); };
-  R.locked=false;
 }
+// definitions only show once a question is answered: there are none in the exam
+const quizTerms=it=>termChips($("#tch"), [it.q,it.ctx||"",...(it.o||[])].map(plain).join(" "), S.subj);
 function mcqAnswer(k){
   if (R.locked) return; R.locked=true;
   const it=R.items[R.i], ok=k===it.a;
@@ -859,6 +861,7 @@ function mcqAnswer(k){
   if (ok) R.score++; { const p=app.querySelectorAll(".playhead .pill"); if(p[1]) p[1].textContent="✓ "+R.score; }
   R.log.push({it,ok,k}); record(S.subj,it,ok);
   $("#fb").innerHTML=`<div class="fb ${ok?"good":"no"}"><h4>${ok?"✓ Correct":"✗ Not quite"}</h4>${it.w?`<p>${fmt(it.w)}</p>`:""}</div>`;
+  quizTerms(it);
   $("#nx").style.display=""; $("#nx").focus();
 }
 function calcAnswer(it,v){
@@ -872,6 +875,7 @@ function calcAnswer(it,v){
     ${it.formula?`<div class="formula">${fmt(it.formula)}</div>`:""}
     ${(it.steps||[]).length?`<p class="lab" style="margin-top:10px">Worked answer</p><ol class="steps">${it.steps.map(s=>`<li>${fmt(s)}</li>`).join("")}</ol>`:""}
     ${it.w?`<p>${fmt(it.w)}</p>`:""}</div>`;
+  quizTerms(it);
   const a=$(".actions"); a.innerHTML=`<span class="hint">${ok?"":"Check each step against yours."}</span><button class="btn" id="nx">${R.i+1<R.items.length?"Next →":"See results →"}</button>`;
   $("#nx").onclick=nextQ; $("#nx").focus();
 }
@@ -1287,15 +1291,14 @@ function writtenQ(q, list, label, back){
   app.innerHTML=`<button class="back" id="bk">← ${esc(label)} written questions</button>
    <div class="card" style="margin-top:8px"><div class="row"><span class="tag acc">${esc(q.s||"")}</span><span class="tag">${q.m} marks</span>${q.ai?`<span class="tag">AI-written</span>`:""}${q.ct?`<span class="tag">${esc(q.ct)}</span>`:""}</div>
    ${q.ctx?`<div class="ctx">${q.ctxTitle?`<b>${esc(q.ctxTitle)}</b>`:""}${q.ctxHtml?q.ctx:fmt(q.ctx)}</div>`:(q.ctxTitle?`<div class="ctx"><b>${esc(q.ctxTitle)}</b></div>`:"")}
-   <div class="qtext">${fmt(q.q)} <span class="mark">[${q.m}]</span></div>${pracNote(q)?`<p class="pnote">${esc(pracNote(q))}</p>`:""}<div id="tch" class="tch"></div>
+   <div class="qtext">${fmt(q.q)} <span class="mark">[${q.m}]</span></div>${pracNote(q)?`<p class="pnote">${esc(pracNote(q))}</p>`:""}
    <textarea class="ans" id="ta" placeholder="Write your answer. Aim for ${q.m} clear, separate points…">${esc(prev&&prev.ans||"")}</textarea>
-   <div class="hint" id="wc"></div><div id="fb"></div>
+   <div class="hint" id="wc"></div><div id="tch" class="tch"></div><div id="fb"></div>
    <div class="actions"><span class="hint">${prev&&prev.n?`Best so far: ${prev.best}/${q.m}`:""}</span><span class="row"><button class="btn ghost" id="sub">mark it myself</button><button class="btn" id="ai">AI mark</button></span></div></div>`;
-  termChips($("#tch"), plain(q.q)+" "+plain(q.ctx||""), sid);
   const ta=$("#ta"), wc=()=>{ const n=ta.value.trim().split(/\s+/).filter(Boolean).length; $("#wc").textContent=plural(n,"word")+(n>q.m*35?` · that's long for ${q.m} marks`:""); };
   ta.oninput=()=>{ wc(); S.w[key]={...(S.w[key]||{best:0}),ans:ta.value,t:Date.now()}; save(); }; wc();
   $("#bk").onclick=()=>go(listHash);
-  const show=()=>q.bands?bandMark():msMark();
+  const show=()=>{ termChips($("#tch"), plain(q.q)+" "+plain(q.ctx||""), sid); q.bands?bandMark():msMark(); };   // terms only once you mark it, like the exam
   $("#sub").onclick=()=>{ if(q.lk) return msLockBox(); show(); };
   $("#ai").onclick=()=>{ if(q.lk) return msLockBox(); if(!ta.value.trim()) return toast("write an answer first");
     if (!aiKey()) return aiBox(()=>$("#ai").click()); show(); runAI(); };
